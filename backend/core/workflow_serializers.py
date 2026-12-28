@@ -1,0 +1,88 @@
+"""Contract fields for strict JSON input and public projections."""
+
+from drf_spectacular.utils import extend_schema_field
+from rest_framework import serializers
+
+from .models import ParcelSize, QuestStatus, RunStatus
+from .serializers import PublicUserSerializer, StrictInputSerializer
+
+
+class PublicId(serializers.UUIDField):
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        value = super().to_internal_value(data)
+        if data.lower() != str(value):
+            self.fail("invalid")
+        return value
+
+
+@extend_schema_field({"type": "boolean", "description": "Must be true."})
+class Consent(serializers.BooleanField):
+    def to_internal_value(self, data):
+        if data is not True:
+            raise serializers.ValidationError("Must be true.")
+        return True
+
+
+class AskInput(StrictInputSerializer):
+    locationId = PublicId()
+    parcelRef = serializers.RegexField(r"\APKG-[A-Z0-9]{4,12}\Z", trim_whitespace=False)
+    size = serializers.ChoiceField(choices=ParcelSize.choices)
+    prepaid = Consent()
+    authorized = Consent()
+    runId = PublicId(required=False)
+
+
+class QuestOutput(serializers.Serializer):
+    id = serializers.UUIDField()
+    requester = PublicUserSerializer(source="requester.profile")
+    locationId = serializers.UUIDField(source="location_id")
+    size = serializers.ChoiceField(choices=ParcelSize.choices)
+    status = serializers.ChoiceField(choices=QuestStatus.choices)
+    runId = serializers.UUIDField(source="run_id", allow_null=True)
+    runner = PublicUserSerializer(source="run.runner.profile", allow_null=True)
+    expiresAt = serializers.DateTimeField(source="expires_at")
+    holdUntil = serializers.DateTimeField(source="hold_until", allow_null=True)
+    assignmentId = serializers.UUIDField(source="current_assignment", allow_null=True)
+    onHold = serializers.BooleanField(source="on_hold")
+    updatedAt = serializers.DateTimeField(source="updated_at")
+
+
+class QuestDetail(serializers.Serializer):
+    quest = QuestOutput()
+    parcelRef = serializers.CharField(allow_null=True)
+    canChat = serializers.BooleanField()
+
+
+class JsonInteger(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if type(data) is not int:
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class PingInput(StrictInputSerializer):
+    locationId = PublicId()
+    capacity = JsonInteger(min_value=1, max_value=5)
+    durationMinutes = JsonInteger(help_text="Choose 5, 10 or 15 minutes.")
+
+    def validate_durationMinutes(self, value):
+        if value not in (5, 10, 15):
+            raise serializers.ValidationError("Choose 5, 10 or 15 minutes.")
+        return value
+
+
+class RunOutput(serializers.Serializer):
+    id = serializers.UUIDField()
+    runner = PublicUserSerializer(source="runner.profile")
+    locationId = serializers.UUIDField(source="location_id")
+    capacity = serializers.IntegerField()
+    available = serializers.IntegerField(source="free")
+    status = serializers.ChoiceField(choices=RunStatus.choices)
+    expiresAt = serializers.DateTimeField(source="expires_at")
+
+
+class AddInput(StrictInputSerializer):
+    runId = PublicId()
+    expectedStatus = serializers.ChoiceField(choices=[QuestStatus.HELD, QuestStatus.PENDING])

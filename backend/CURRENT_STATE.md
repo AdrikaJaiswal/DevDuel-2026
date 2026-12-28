@@ -1,6 +1,6 @@
 # Pingo handoff • 28 December 2026
 
-**Phase 2A runs locally.** Integration owner Karthikk. Branch `feature/pingo-core`, base `d58aafe5a0622eabe6ed0fb861f4d2defcb6d703` (merged Phase 1). Phase 2A is uncommitted. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 2B verified locally.** Integration owner Karthikk. Branch `feature/pingo-core`, base `44c3b84` (merged Phase 2A). Local work is unstaged. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -11,12 +11,20 @@
 |`POST /api/v1/auth/login`|Seeded students only, required CSRF, session rotation and rolling IP and username limits|
 |`POST /api/v1/auth/logout`|Revokes the session and returns a fresh anonymous bootstrap|
 |`GET /api/v1/locations`|Student session required, enabled locations and current open capacity|
+|`POST /api/v1/quests`|Ask, 201 PENDING or targeted HELD|
+|`GET /api/v1/quests/mine?as=requester` or `?as=runner`|Own requests or linked work, including holds|
+|`GET /api/v1/quests/{q}`|Participant detail with restricted parcelRef and canChat|
+|`POST /api/v1/runs`|Ping, 201 OPEN with capacity 1–5 for 5, 10 or 15 minutes|
+|`GET /api/v1/runs?locationId={uuid}`|Available runs excluding the caller's own|
+|`GET /api/v1/runs/mine`|Current and recent runs with live availability|
+|`GET /api/v1/runs/{r}/candidates`|Run owner only, own holds first and eligible pending previews|
+|`POST /api/v1/quests/{q}/accept`|Add, 200 ACCEPTED with a fresh assignmentId|
 
-[Swagger](http://127.0.0.1:8000/api/docs/) and [schema](http://127.0.0.1:8000/api/schema/) are debug-only. [Admin](http://127.0.0.1:8000/admin/) is staff-only and read-only for domain records. No other v1 endpoints are implemented. Contract copies remain byte-identical and describe later phases too.
+[Swagger](http://127.0.0.1:8000/api/docs/) and [schema](http://127.0.0.1:8000/api/schema/) are debug-only. [Admin](http://127.0.0.1:8000/admin/) is staff-only and read-only for domain records. Both frozen contracts also describe later phases.
 
 ## Phase 2A • internal interfaces
 
-`core.api.mutation` guards strict DRF POSTs with locked student/session revalidation, 24-hour PostgreSQL replay and resource reauthorization. `core.access` supplies ordered workflow locks and owner, participant and recipient checks. Scope `chat` enforces the rolling 20-send limit. Scope `notice.read` enforces the recipient. These are shared interfaces only. No new routes or comms models.
+`core.api.mutation` guards strict DRF POSTs with locked student/session revalidation, 24-hour PostgreSQL replay and resource reauthorization. `core.access` supplies ordered workflow locks and owner, participant and recipient checks. Scope `chat` enforces the rolling 20-send limit. Scope `notice.read` enforces the recipient. Comms owns its models and routes.
 
 For existing installations, run `.venv/bin/python manage.py migrate --plan` and `.venv/bin/python manage.py migrate --noinput` from `backend/`. Optional `.venv/bin/python manage.py purge_replays` removes expired replay metadata. Cleanup is unscheduled and key reuse works without it.
 
@@ -41,7 +49,7 @@ For subsequent starts from the repository root, run `backend/.venv/bin/python ba
 - `init_local.py` creates `.env` from [the example](.env.example) with fresh secrets and refuses to replace an existing file. Process environment takes priority. The local URL `postgresql:////tmp/pingo` uses the `/tmp` Unix socket, default port 5432 and the current OS user. Adjust `DATABASE_URL` privately before migrating on another machine. No SQLite fallback.
 - Four synthetic student usernames are `requester_1`, `requester_2`, `runner_1` and `runner_2`. Read the matching `DEMO_<UPPERCASE_USERNAME>_PASSWORD` in the private file using a local editor. Either role is available to each student. Never print or share the file. Seeding preserves existing passwords and disabled locations. Main Gate, North Parcel Desk and Hostel Pickup Point are seeded. No runs or quests are seeded.
 - No staff account was seeded. An authorized operator can run `.venv/bin/python manage.py createsuperuser` from `backend/` in a private interactive terminal. Choose a separate identity and unique password. Use a separate browser profile.
-- Native PostgreSQL 18.6 has 20 migrations applied through `contenttypes.0002`, `auth.0012`, `admin.0003`, `sessions.0001` and `core.0002_mutation_replay`. Core contains Profile, Location, Run, Quest, Assignment, LoginWindow and Replay. Django supplies User. Comms has no migrations yet.
+- Native PostgreSQL 18.6 has 21 migrations applied through `core.0003_workflow_events_and_skips`. This migration only adds Event and Skip. Comms has no migrations yet. Run `.venv/bin/python manage.py reconcile_expiry` for batch cleanup. No scheduler is installed. Workflow reads and writes also enforce deadlines.
 
 ## Frontend integration
 
@@ -49,7 +57,21 @@ Use one origin. Proxy `/api/` to `http://127.0.0.1:8000`, preserving the full pa
 
 Use relative fetches with credentials. GET `/api/v1/auth/session` first. Keep `data.csrfToken` in memory, send it in `X-CSRFToken` on every JSON POST, and replace it after login and logout. Send `{}` on logout. Refresh the bootstrap on CSRF failure and respect Retry-After. Never cache API responses.
 
+### Pickup example
+
+Use `/api/v1` and a new UUID `Idempotency-Key` per action. On timeout retry the identical body and key. Substitute the UUIDs returned by the API.
+
+1. Requester posts `/quests` with `{"locationId":"<location>","parcelRef":"PKG-DEMO1","size":"SMALL","prepaid":true,"authorized":true}`.
+2. Runner posts `/runs` with `{"locationId":"<location>","capacity":1,"durationMinutes":10}`, then fetches `/runs/{r}/candidates`.
+3. Runner posts `/quests/{q}/accept` with `{"runId":"<run>","expectedStatus":"PENDING"}`. Use the exact candidate status. Refetch on 409 or 410. A successful retry returns current state.
+
+For a targeted Ask, discover the run first and include its `runId`. Display `holdUntil` against `serverTime`. The runner can accept their HELD candidate even at zero free slots. A timed-out hold returns to the pool while the 30-minute request is timely. See [the frozen flow](CONTRACT.md) and `tests/test_workflow_http.py`.
+
 ## Checks executed locally
+
+**Phase 2B** passed **117/117** PostgreSQL tests, including 38 new tests. Focus with `manage.py test tests.test_workflows tests.test_workflow_races tests.test_workflow_http`. Eight new races used separate connections. The three-user live HTTP test used isolated cookies and disposable data for open and targeted requests, acceptance, privacy, replay and logout. Django removed the test database. Local migration 0003 preserved development row counts.
+
+`manage.py check --database default`, `makemigrations --check --dry-run`, `migrate --check`, `spectacular --validate --fail-on-warn` (13 operations on 12 paths) and both contract checks passed. The real comms placeholder emitted warnings during HTTP testing. No Notice delivery, remote CI or deployment was tested.
 
 **Phase 2A** used the existing PostgreSQL installation. `manage.py test` passed **79/79** including 35 new tests. Run `manage.py test tests.test_mutations tests.test_mutation_races` to focus on them. Eleven race tests use separate connections. Identical concurrent requests committed once, different bodies gave one 409 and a rollback released the key to a waiter. Tests also covered permission changes during lock waits. Test-only views use an isolated URL configuration. Django removed `test_pingo`.
 
@@ -68,6 +90,4 @@ From `backend/` with `.venv/bin/python` as the interpreter
 
 ## Next owner and limits
 
-[TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md) gives the communications owner the POST interface and integration examples. Use the reviewed 2A changes once shared. [DECISIONS.md](DECISIONS.md) covers lock order, retries and the core authorization hook. [DEPLOYMENT.md](DEPLOYMENT.md) covers the optional backend-only Render configuration.
-
-Phase 2B can build open Ask → Ping → Add, per-action quotas, transactional eligibility, expiry and capacity decisions with PostgreSQL races. No parcel lifecycle, handover, disputes, communications persistence or additional public endpoints were implemented in 2A. Keep private data synthetic.
+[TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md) describes the notification and chat boundaries. Next integrate the teammate's Notice storage and verify delivery, replay and rollback with real Notice rows. Chat and notification routes remain pending even when `canChat` indicates eligibility. Skip actions, lock, abort, cancellation, collection, handover and disputes remain outside this slice. See [DECISIONS.md](DECISIONS.md) for transaction guarantees and [DEPLOYMENT.md](DEPLOYMENT.md) for optional hosting.

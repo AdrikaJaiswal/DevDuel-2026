@@ -1,6 +1,6 @@
-# Comms handoff • Phase 2A
+# Comms handoff • Phase 2B
 
-Phase 1 is merged. Phase 2A is local on `feature/pingo-core`. The write interfaces below require the integrated 2A changes. Check that `core.0002_mutation_replay` is applied with `.venv/bin/python manage.py showmigrations core` before testing them.
+Phase 2A is merged. Phase 2B is local on `feature/pingo-core`. The shared POST guards require `core.0002_mutation_replay`. For the new pickup routes, apply `core.0003_workflow_events_and_skips` as well. Check with `.venv/bin/python manage.py showmigrations core`.
 
 ## Ownership and branch point
 
@@ -10,7 +10,7 @@ Phase 1 is merged. Phase 2A is local on `feature/pingo-core`. The write interfac
 |Comms teammate|`backend/comms/` including its tests and migrations, `backend/qa/` and `backend/docs/demo.md`|
 |Frontend team|UI and development proxy|
 
-Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk to bring in the reviewed 2A changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
+Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 2B changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
 
 ## Setup and checks
 
@@ -54,7 +54,13 @@ from core.api import ApiError, ok, mutation
 |`ok(data, status=200)`|Returns a DRF Response with data and serverTime. Use 201 for a new message.|
 |`ApiError(code, message, status, fields=None)`|Raise for a contract error with a safe public message. The global handler supplies serverTime.|
 |`@mutation(scope, *, status=None)`|Decorate DRF APIView.post. Core validates input, locks and reauthorizes, calls the write handler only for a fresh intent and wraps the public result with `ok`.|
-|`comms.services.notify(*, recipient_id, kind, quest_id=None)`|Teammate replaces the explicit NotImplementedError with one Notice insert in the caller's transaction. Use the internal User PK and optional quest UUID. Propagate failures. Core will import inside services.|
+|`comms.services.notify(*, recipient_id, kind, quest_id=None)`|Teammate replaces the explicit NotImplementedError with one Notice insert in the caller's transaction. Use the internal User PK and optional quest UUID. Propagate failures. Core imports inside `core.transitions.record`.|
+
+### Pickup integration
+
+Use the [pickup example](CURRENT_STATE.md#pickup-example) or `tests/test_workflow_http.py` to obtain a real accepted quest and its `assignmentId`. Pass those exact UUIDs to `chat_assignment`. A hold only grants a candidate preview. A released assignment loses access even if the same request is later accepted again.
+
+Core calls `notify` for HELD to the runner, ACCEPTED to the requester, RELEASED or EXPIRED to the requester, and RUN_ENDED to the runner with `quest_id=None`. Write synchronously in the existing transaction. Never send a body or parcel label in a notice. The current placeholder produces a warning and a core audit marker only. There is no delivery or backfill. When Notice lands, Karthikk removes the placeholder handling and verifies one Notice per effect, none on replay or rollback. Comms can depend on the initial core migration.
 
 ### Integrating a POST
 
@@ -110,4 +116,4 @@ Example future message POST body and notice page, both synthetic
 {"data":{"items":[{"id":"b202b202-1234-4134-9123-000000000002","questId":"c303c303-1234-4134-9123-000000000003","kind":"MESSAGE","createdAt":"2026-12-28T12:00:00Z","read":false}],"next":null},"serverTime":"2026-12-28T12:00:01Z"}
 ~~~
 
-Test outsiders, reassignment, disputes, completion, duplicate timestamps, private read state, repeat sends and Notice rollback. Use `Client(enforce_csrf_checks=True)` and demo profiles with configured usernames and `is_demo=True`. Create Run, Quest and Assignment directly in the test database while lifecycle endpoints are pending. Record blocked integration cases in your PR.
+Test outsiders, reassignment, disputes, completion, duplicate timestamps, private read state, repeat sends and Notice rollback. Use `Client(enforce_csrf_checks=True)` and demo profiles with configured usernames and `is_demo=True`. Use direct database fixtures for lifecycle states beyond acceptance. Record blocked integration cases in your PR.

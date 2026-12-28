@@ -183,7 +183,7 @@ class Assignment(models.Model):
 
 
 class LoginWindow(models.Model):
-    """A rolling login limit shared across workers. Keys are scoped digests."""
+    """Rolling login, Ask and Ping windows shared across workers. Keys are scoped digests."""
 
     key = models.CharField(primary_key=True, max_length=64)
     attempts = ArrayField(models.DateTimeField(), size=5, default=list)
@@ -220,4 +220,36 @@ class Replay(PublicRecord):
         ]
         indexes = [
             models.Index(fields=["actor", "scope", "created_at"], name="replay_actor_window"),
+        ]
+
+
+class Skip(PublicRecord):
+    """A runner's exclusion applies only to this run and quest."""
+
+    run = models.ForeignKey(Run, on_delete=models.PROTECT, related_name="skips")
+    quest = models.ForeignKey(Quest, on_delete=models.PROTECT, related_name="skips")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["run", "quest"], name="one_skip_per_run_quest")
+        ]
+
+
+class Event(PublicRecord):
+    """Append-only core transition history. System expiry has no actor."""
+
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
+    run = models.ForeignKey(Run, null=True, on_delete=models.PROTECT)
+    quest = models.ForeignKey(Quest, null=True, on_delete=models.PROTECT)
+    action = models.CharField(max_length=24)
+    old_status = models.CharField(max_length=9, blank=True)
+    new_status = models.CharField(max_length=9)
+    reason = models.CharField(max_length=32, blank=True)
+    request_id = models.UUIDField(default=uuid.uuid4)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(run__isnull=False) | Q(quest__isnull=False), name="event_has_subject"
+            )
         ]
