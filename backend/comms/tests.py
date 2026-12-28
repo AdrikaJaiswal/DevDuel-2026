@@ -6,11 +6,13 @@ from django.db import OperationalError
 from django.test import TransactionTestCase, override_settings
 from django.utils.timezone import now
 
+from core import staff
 from core.expiry import reconcile_due
 from core.models import Assignment, Quest, Replay, Run
 from tests import test_mutation_races as races
 from tests.support import API, FoundationCase
 from tests.test_mutations import send, student_client
+from tests.test_reports import operator
 from tests.test_workflows import ASK, accept_body, accept_url, ask_body
 
 from .models import Message, Notice
@@ -30,6 +32,65 @@ class ChatTests(FoundationCase):
         self.r = student_client(self.runner)
         self.b = student_client(self.other)
         self.key = uuid4()
+
+    def test_strict_posts(self):
+        self.envelope(send(self.a, self.key, self.data, self.path + "?before=x"), 400, "INVALID")
+        duplicate = '{"assignmentId":"%s","body":"Hi","body":"Hi"}' % self.assignment.pk
+        self.envelope(send(self.a, self.key, duplicate, self.path), 400, "INVALID")
+        notice = Notice.objects.create(recipient=self.requester, kind="RUN_ENDED")
+        self.envelope(send(self.a, self.key, "", f"{INBOX}/{notice.pk}/read"), 400, "INVALID")
+        notice.refresh_from_db()
+        self.assertIsNone(notice.read_at)
+        self.assertFalse(Message.objects.exists())
+
+    def fail_second_notice(self):
+        insert = Notice.objects.create
+
+        def fail(**kwargs):
+            if Notice.objects.filter(kind=kwargs["kind"]).exists():
+                raise OperationalError
+            return insert(**kwargs)
+
+        return patch.object(Notice.objects, "create", side_effect=fail)
+
+    def collect(self):
+        path = f"{ASK}/{self.quest.pk}"
+        self.envelope(send(self.r, uuid4(), self.params | {"authorized": True}, path + "/collect"))
+        return path
+
+    def test_completion_rolls_back_both_notices(self):
+        path = self.collect()
+        issued = self.envelope(send(self.a, uuid4(), {}, path + "/code"))
+        body = self.params | {"code": issued["code"]}
+        with self.fail_second_notice():
+            self.envelope(send(self.r, self.key, body, path + "/verify"), 503, "UNAVAILABLE")
+        self.assertFalse(Notice.objects.filter(kind="COMPLETED").exists())
+        self.quest.refresh_from_db()
+        self.assertEqual(self.quest.status, "COLLECTED")
+        self.envelope(send(self.r, self.key, body, path + "/verify"))
+        self.assertCountEqual(Notice.objects.filter(kind="COMPLETED").values_list("recipient_id", flat=True),
+                              [self.requester.pk, self.runner.pk])
+
+    def test_staff_return_and_resolution_rollback(self):
+        path = self.collect()
+        self.envelope(send(self.a, self.key, self.data, self.path), 201)
+        report = self.envelope(send(self.a, uuid4(), {"reason": "UNSAFE"}, path + "/report"), 201)
+        self.blocked(self.a)
+        actor = operator()
+        form = staff.ResolutionForm({"outcome": "RETURN", "reason": "Return confirmed",
+                                     "evidence": "Synthetic desk record"})
+        with self.fail_second_notice(), self.assertRaises(OperationalError):
+            staff.resolve_report(actor, report["id"], form)
+        self.assertFalse(Notice.objects.filter(kind="RESOLVED").exists())
+        self.quest.refresh_from_db()
+        self.assertTrue(self.quest.on_hold)
+        staff.resolve_report(actor, report["id"], form)
+        self.assignment.refresh_from_db()
+        self.assertIsNotNone(self.assignment.returned_at)
+        self.assertCountEqual(Notice.objects.filter(kind="RESOLVED").values_list("recipient_id", flat=True),
+                              [self.requester.pk, self.runner.pk])
+        self.blocked(self.a)
+        self.blocked(self.r)
 
     def test_send_retry_and_privacy(self):
         first = self.envelope(send(self.a, self.key, self.data, self.path), 201)

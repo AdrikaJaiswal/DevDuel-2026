@@ -1,13 +1,12 @@
 from django.shortcuts import get_object_or_404
 from django.utils.timezone import now
-from drf_spectacular.utils import extend_schema
-from rest_framework.views import APIView
+from drf_spectacular.utils import OpenApiExample, extend_schema
 
 from core.access import chat_assignment
-from core.api import mutation
-from core.schema import RETRY, envelope
+from core.api import CoreView, mutation
+from core.schema import ACCEPTED, EXAMPLE_TIME, RETRY, envelope
 from core.serializers import StrictInputSerializer
-from core.workflow_views import WRITE, responses
+from core.workflow_views import EMPTY, WRITE, responses
 
 from . import services
 from .models import Message, Notice
@@ -17,11 +16,23 @@ from .serializers import (
 )
 
 
-class Messages(APIView):
+SEND = {"assignmentId": ACCEPTED["assignmentId"], "body": "Near the pickup desk."}
+MESSAGE = {
+    **SEND, "id": "a707a707-1234-4134-9123-000000000007",
+    "sender": ACCEPTED["requester"], "createdAt": EXAMPLE_TIME,
+}
+NOTICE = {
+    "id": "b808b808-1234-4134-9123-000000000008", "questId": ACCEPTED["id"],
+    "kind": "MESSAGE", "createdAt": EXAMPLE_TIME, "read": False,
+}
+
+
+class Messages(CoreView):
+    accepts_query = True
     serializer_class = SendInput
 
     @extend_schema(parameters=[ThreadQuery], responses=responses(
-        envelope("MessagePageResponse", "data", MessagePage())))
+        envelope("MessagePageResponse", "data", MessagePage()), {"items": [MESSAGE], "next": None}))
     def get(self, request, q):
         params = query(request, ThreadQuery)
         assignment = chat_assignment(
@@ -30,9 +41,13 @@ class Messages(APIView):
         rows = Message.objects.filter(assignment=assignment).select_related("sender__profile")
         return page(rows, MessageOutput, f"thread.{assignment.pk}", params.get("before"))
 
-    @extend_schema(request=SendInput, parameters=[*WRITE, RETRY], responses=responses(
-        envelope("MessageResponse", "data", MessageOutput()), status=201,
-        errors={403: "CSRF", 409: "KEY_REUSED", 429: "LIMITED"}))
+    @extend_schema(
+        request=SendInput, parameters=[*WRITE, RETRY],
+        examples=[OpenApiExample("Send a message", request_only=True, value=SEND)],
+        responses=responses(
+            envelope("MessageResponse", "data", MessageOutput()), MESSAGE, status=201,
+            errors={403: "CSRF", 409: "KEY_REUSED", 429: "LIMITED"}),
+    )
     @mutation("chat")
     def post(self, request, q, *, data, access):
         message = Message.objects.create(assignment=access, sender=request.user, body=data["body"])
@@ -46,21 +61,24 @@ class Messages(APIView):
         return MessageOutput(row).data
 
 
-class Notifications(APIView):
+class Notifications(CoreView):
+    accepts_query = True
+
     @extend_schema(parameters=[PageQuery], responses=responses(
-        envelope("NoticePageResponse", "data", NoticePage())))
+        envelope("NoticePageResponse", "data", NoticePage()), {"items": [NOTICE], "next": None}))
     def get(self, request):
         params = query(request, PageQuery)
         rows = Notice.objects.filter(recipient=request.user)
         return page(rows, NoticeOutput, f"inbox.{request.user.pk}", params.get("before"))
 
 
-class ReadNotice(APIView):
+class ReadNotice(CoreView):
     serializer_class = StrictInputSerializer
     notice_queryset = Notice.objects.all()
 
-    @extend_schema(request=StrictInputSerializer, parameters=WRITE, responses=responses(
-        envelope("NoticeResponse", "data", NoticeOutput()), errors={403: "CSRF", 409: "KEY_REUSED"}))
+    @extend_schema(request=EMPTY, parameters=WRITE, responses=responses(
+        envelope("NoticeResponse", "data", NoticeOutput()), NOTICE | {"read": True},
+        errors={403: "CSRF", 409: "KEY_REUSED"}))
     @mutation("notice.read")
     def post(self, request, n, *, data, access):
         if access.read_at is None:

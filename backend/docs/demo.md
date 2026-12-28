@@ -1,13 +1,13 @@
 # PINGO communications rehearsal
 
-Tested base `6d8c1b1` on `feature/pingo-comms` with uncommitted C1-C5 changes.
+Tested base `3cf918e` on `feature/pingo-comms` with local post-merge compatibility changes.
 Use PowerShell from `backend`, Python 3.11 and a local PostgreSQL role with database creation rights.
 Django starts its own loopback server. No development seed or external server is needed.
 
 ## Run the demo
 
 ```powershell
-.venv/Scripts/python.exe manage.py shell -c "from django.db import connection; from django.core.management import call_command; from uuid import uuid4; connection.settings_dict['TEST']['NAME']='test_c5_'+uuid4().hex; call_command('test', 'comms', 'qa')"
+.venv/Scripts/python.exe -X utf8 manage.py shell -c "from django.db import connection; from django.core.management import call_command; from uuid import uuid4; connection.settings_dict['TEST']['NAME']='test_comms_'+uuid4().hex; call_command('test', 'comms', 'qa')"
 ```
 
 For HTTP alone, remove `'comms', ` from the test labels. For full regression use
@@ -25,30 +25,62 @@ the public API under `/api/v1` with independent cookies, rotated CSRF tokens and
 4. Fetch `notifications` separately. Expect HELD and one unread MESSAGE for the runner, ACCEPTED for the requester and an empty stranger inbox. Only the runner can POST `notifications/{n}/read`. Retry the acknowledgement.
 5. Log out the runner. Thread, inbox and acknowledgement retry must return 401. Requester access and stranger denial must remain unchanged. Sign the runner back in and verify the read flag persists.
 
-## Fixture coverage and integration handoff
+## Live lifecycle checks
 
-`comms/tests.py` uses isolated database state for expiry, collected custody, dispute, completion and replacement.
-It checks stale reads, fresh sends and replay, including the former runner's own retry.
-Replacement history starts empty and rejects the old cursor. Other cases cover tied timestamps with intervening inserts,
-recipient scope, CSRF, throttling, unsafe text, rollback and simultaneous sends on separate PostgreSQL connections.
+The other three HTTP tests each start with an open quest, acceptance and a requester message.
+Run the same QA suite above. No manual state changes are needed for these scenarios.
+
+- Collect the parcel. The requester receives COLLECTED. Both participants can still chat.
+  Issue the in-app handover value and verify it in memory. Repeat verification with the same key.
+  Each participant receives one COMPLETED. Both lose access.
+- Report an accepted pickup and repeat the request. Only the other participant receives REPORTED.
+  Both lose chat access while the report is open.
+- Abort the run twice with the same key. The requester receives one RELEASED. Accept again with a
+  replacement runner. The new thread is empty and the previous thread remains inaccessible.
+  Cancel twice with the same key. The replacement receives one CANCELLED and loses thread access.
+
+For completion, dispute, abort and reassignment the tests expect 404 on both participants' old
+thread reads and fresh sends, plus the original sender's retry. Cancellation checks the new thread read.
+
+## Database and service tests
+
+`comms/tests.py` uses isolated fixtures for expiry, collected custody, replacement cursors and
+tied timestamps with intervening inserts. It also exercises strict JSON, CSRF, recipient scope,
+throttling, unsafe text and simultaneous sends over separate PostgreSQL connections.
 Filtering obvious codes and links cannot detect every secret.
 
-Karthikk owns the remaining core wiring. `core.workflows` emits HELD and ACCEPTED.
-`core.expiry` emits RELEASED, EXPIRED and RUN_ENDED. Both call `core.transitions.record`, which invokes
-`comms.services.notify`. Remove the temporary pending-storage fallback during integration.
-Chat emits MESSAGE directly. COLLECTED, COMPLETED, CANCELLED, REPORTED and RESOLVED have no core callers
-at this base. Repeat lifecycle checks over HTTP when those actions land.
+The staff return test uses the resolution service directly with a synthetic authorized operator.
+It verifies RESOLVED for both participants and continued chat denial after return.
+Injected second-insert failures roll back the first notice and the associated state change
+for both resolution and completion. Retrying successfully creates one notice per participant.
+
+## Integrated results
+
+Windows Python 3.11 and PostgreSQL passed 18/18 targeted tests, including four live HTTP tests.
+Django checks passed. The local migration plan contained only core 0004 and 0005.
+Both applied with existing core and comms row counts unchanged.
+`showmigrations core comms` confirmed core 0001-0005 and comms 0001 applied.
+`makemigrations --check --dry-run` and `migrate --check` passed.
+Strict OpenAPI validation passed for 25 operations using temporary output.
+All four comms success examples and both POST examples validated against their schemas.
+Native `check_contract.py` reported missing examples on CRLF. Temporary committed LF copies passed
+all three examples. Use Python UTF-8 mode for full discovery on Windows because
+`tests/test_contract.py` reads the contract using the default encoding.
+
 Frontend and phone rehearsal remain pending.
 
-## Observed results
+## Shared test handoff for Karthikk
 
-Windows Python 3.11.9 and PostgreSQL passed 12/12 targeted tests (11 comms and one live HTTP)
-and 129/129 full regression tests. All five HTTP steps above passed, including one message and one
-MESSAGE notice after retry. The fixture checks for revoked access passed. Django removed both disposable databases.
+The default Windows run reported 254 tests, two failures and one CP1252 import error.
+With `-X utf8`, full discovery ran 256 tests. 254 passed, two failed and none were skipped.
+Django removed the disposable databases. Both failures belong to
+`tests/test_hardening.py::CommsBoundaryTests`.
 
-`manage.py check --database default`, `makemigrations --check --dry-run`, `migrate --check`
-and `spectacular --validate --fail-on-warn` with a temporary output file passed.
-`showmigrations core comms` confirmed core 0001-0003 and comms 0001 applied.
-Both working contracts matched byte for byte. Native `check_contract.py` reported
-`Missing JSON examples` on CRLF. Running the committed checker against temporary copies
-of both HEAD blobs with LF parsed all three examples.
+- `test_development_placeholder_is_explicit_and_retries_do_not_repeat_it` expects a warning.
+  Real storage inserts one HELD notice across retries and emits no placeholder warning.
+- `test_hosted_demo_blocked_and_pending_notice_rolls_back` expects `core.E001`.
+  With Notice registered, the hosted-demo storage check correctly returns no issues.
+
+Replace these placeholder expectations with persistence and rollback assertions at integration,
+remove the sentinel handling in `core.transitions` and read the frozen contract explicitly as UTF-8
+in the shared contract test. The shared files remain unchanged in this branch.

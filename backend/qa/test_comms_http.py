@@ -81,3 +81,74 @@ class CommunicationsHTTP(LiveServerTestCase):
         self.assertEqual(stranger.api(page, expected=404), "NOT_FOUND")
         runner.api("auth/login", credentials)
         self.assertEqual(runner.api("notifications")["items"], [notice | {"read": True}, held])
+
+    def start_chat(self):
+        self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
+        self.gate = Location.objects.create(name="Lifecycle Gate")
+        self.a, _ = self.login("requester_1")
+        self.r, _ = self.login("runner_1")
+        self.run = self.r.api("runs", ping_body(self.gate), 201, key=uuid4())
+        quest = self.a.api("quests", ask_body(self.gate), 201, key=uuid4())
+        self.path = f"quests/{quest['id']}"
+        accept = {"runId": self.run["id"], "expectedStatus": "PENDING"}
+        accepted = self.r.api(self.path + "/accept", accept, key=uuid4())
+        self.link = {"assignmentId": accepted["assignmentId"]}
+        self.thread = self.path + "/messages"
+        self.page = self.thread + "?assignmentId=" + accepted["assignmentId"]
+        self.key = uuid4()
+        self.body = self.link | {"body": "At the desk"}
+        self.a.api(self.thread, self.body, 201, key=self.key)
+
+    def revoked(self):
+        for browser in (self.a, self.r):
+            self.assertEqual(browser.api(self.page, expected=404), "NOT_FOUND")
+            self.assertEqual(browser.api(self.thread, self.body, 404, key=uuid4()), "NOT_FOUND")
+        self.assertEqual(self.a.api(self.thread, self.body, 404, key=self.key), "NOT_FOUND")
+
+    def kinds(self, browser):
+        return [row["kind"] for row in browser.api("notifications")["items"]]
+
+    def test_completion(self):
+        self.start_chat()
+        self.r.api(self.path + "/collect", self.link | {"authorized": True}, key=uuid4())
+        self.assertEqual(self.kinds(self.a), ["COLLECTED", "ACCEPTED"])
+        self.assertEqual(len(self.r.api(self.page)["items"]), 1)
+        self.r.api(self.thread, self.link | {"body": "Ready"}, 201, key=uuid4())
+        issued = self.a.api(self.path + "/code", {}, key=uuid4())
+        key = uuid4()
+        for _ in range(2):
+            result = self.r.api(self.path + "/verify", self.link | {"code": issued["code"]}, key=key)
+            self.assertEqual(result["status"], "COMPLETED")
+        self.revoked()
+        self.assertEqual(self.kinds(self.a), ["COMPLETED", "MESSAGE", "COLLECTED", "ACCEPTED"])
+        self.assertEqual(self.kinds(self.r), ["COMPLETED", "MESSAGE"])
+
+    def test_dispute(self):
+        self.start_chat()
+        key = uuid4()
+        for _ in range(2):
+            self.a.api(self.path + "/report", {"reason": "UNRESPONSIVE"}, 201, key=key)
+        self.revoked()
+        self.assertEqual(self.kinds(self.r), ["REPORTED", "MESSAGE"])
+        self.assertEqual(self.kinds(self.a), ["ACCEPTED"])
+
+    def test_abort_reassignment_and_cancellation(self):
+        self.start_chat()
+        key = uuid4()
+        for _ in range(2):
+            self.r.api(f"runs/{self.run['id']}/abort", {}, key=key)
+        self.assertEqual(self.kinds(self.a), ["RELEASED", "ACCEPTED"])
+        self.revoked()
+        replacement, _ = self.login("runner_2")
+        run = replacement.api("runs", ping_body(self.gate), 201, key=uuid4())
+        accept = {"runId": run["id"], "expectedStatus": "PENDING"}
+        new = replacement.api(self.path + "/accept", accept, key=uuid4())
+        self.revoked()
+        page = self.thread + "?assignmentId=" + new["assignmentId"]
+        self.assertEqual(replacement.api(self.page, expected=404), "NOT_FOUND")
+        self.assertEqual(replacement.api(page)["items"], [])
+        key = uuid4()
+        for _ in range(2):
+            self.a.api(self.path + "/cancel", {}, key=key)
+        self.assertEqual(self.kinds(replacement), ["CANCELLED"])
+        self.assertEqual(replacement.api(page, expected=404), "NOT_FOUND")
