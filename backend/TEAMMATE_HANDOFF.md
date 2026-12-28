@@ -1,6 +1,6 @@
-# Comms handoff • Phase 2B
+# Comms handoff • Phase 3C
 
-Phase 2A is merged. Phase 2B is local on `feature/pingo-core`. The shared POST guards require `core.0002_mutation_replay`. For the new pickup routes, apply `core.0003_workflow_events_and_skips` as well. Check with `.venv/bin/python manage.py showmigrations core`.
+Phase 3C is local on `feature/pingo-core` above Phase 3B. The shared POST guards require `core.0002_mutation_replay`. Apply core migrations through `core.0005_reports_and_staff_resolution` for the complete pickup flow. Check with `.venv/bin/python manage.py showmigrations core`.
 
 ## Ownership and branch point
 
@@ -10,7 +10,7 @@ Phase 2A is merged. Phase 2B is local on `feature/pingo-core`. The shared POST g
 |Comms teammate|`backend/comms/` including its tests and migrations, `backend/qa/` and `backend/docs/demo.md`|
 |Frontend team|UI and development proxy|
 
-Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 2B changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
+Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 3C changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
 
 ## Setup and checks
 
@@ -61,6 +61,18 @@ from core.api import ApiError, ok, mutation
 Use the [pickup example](CURRENT_STATE.md#pickup-example) or `tests/test_workflow_http.py` to obtain a real accepted quest and its `assignmentId`. Pass those exact UUIDs to `chat_assignment`. A hold only grants a candidate preview. A released assignment loses access even if the same request is later accepted again.
 
 Core calls `notify` for HELD to the runner, ACCEPTED to the requester, RELEASED or EXPIRED to the requester, and RUN_ENDED to the runner with `quest_id=None`. Write synchronously in the existing transaction. Never send a body or parcel label in a notice. The current placeholder produces a warning and a core audit marker only. There is no delivery or backfill. When Notice lands, Karthikk removes the placeholder handling and verifies one Notice per effect, none on replay or rollback. Comms can depend on the initial core migration.
+
+A held skip, lock or abort uses RELEASED for the affected requester, or EXPIRED if the request cutoff has passed. A pending skip sends nothing. Cancellation of held or accepted work sends CANCELLED to the linked runner. Loss of the link revokes details and chat even when a cancelled preview remains in history. Show a generic notice if detail returns 404. Replayed actions and overlapping expiry batches must create no duplicate notices.
+
+### Custody integration
+
+Collect calls `notify` with COLLECTED for the requester. Successful verification calls it with COMPLETED once for each participant. Code issuance and failed checks send nothing. Chat stays assignment-scoped through collection, even after run expiry, and closes on completion or dispute. Never put handover values in messages, notifications, analytics or logs. Test both completion inserts and rollback of the first if the second fails. The core HTTP example is `tests/test_workflow_http.py`.
+
+### Reports and staff decisions
+
+Opening a report calls `notify` with REPORTED for the other participant. The staff queue is the filtered Django Admin list. A successful staff decision sends RESOLVED to both participants. Carry only the quest UUID and notice kind. Keep reasons, reporter identity, evidence and staff details private. Refetch visible details after each notice. Dismissal can also trigger a release or expiry.
+
+Test both chat reads and sends against `chat_assignment` during a hold and after return. Verify one notice per recipient on commit, none on replay or rollback, including failure on the second resolution insert. The current placeholder cannot verify delivery. Phase 4 still needs the two message and two notification operations in the frozen contract.
 
 ### Integrating a POST
 
@@ -116,4 +128,4 @@ Example future message POST body and notice page, both synthetic
 {"data":{"items":[{"id":"b202b202-1234-4134-9123-000000000002","questId":"c303c303-1234-4134-9123-000000000003","kind":"MESSAGE","createdAt":"2026-12-28T12:00:00Z","read":false}],"next":null},"serverTime":"2026-12-28T12:00:01Z"}
 ~~~
 
-Test outsiders, reassignment, disputes, completion, duplicate timestamps, private read state, repeat sends and Notice rollback. Use `Client(enforce_csrf_checks=True)` and demo profiles with configured usernames and `is_demo=True`. Use direct database fixtures for lifecycle states beyond acceptance. Record blocked integration cases in your PR.
+Test outsiders, reassignment, disputes, completion, duplicate timestamps, private read state, repeat sends and Notice rollback. Use `Client(enforce_csrf_checks=True)` and demo profiles with configured usernames and `is_demo=True`. Direct database fixtures can supply lifecycle states without API coverage. Record blocked integration cases in your PR.

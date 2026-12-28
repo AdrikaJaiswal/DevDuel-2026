@@ -3,12 +3,12 @@
 from uuid import UUID
 
 from django.contrib.auth.models import User
-from django.db.models import Case, Exists, F, OuterRef, Q, QuerySet, Subquery, When
+from django.db.models import Case, Exists, OuterRef, Q, QuerySet, Subquery, When
 from django.db.models.functions import Now
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
-from .access import owned_run
+from .access import linked_assignments, owned_run
 from .api import ApiError
 from .expiry import reconcile_due
 from .models import LIVE_RUNS, Assignment, Location, Quest, QuestStatus, Run, RunStatus, Skip
@@ -17,13 +17,7 @@ from .workflow_serializers import QuestOutput, RunOutput
 
 
 def quests() -> QuerySet[Quest]:
-    current = Assignment.objects.filter(
-        Q(quest__status=QuestStatus.ACCEPTED, collected_at=None, completed_at=None)
-        | Q(quest__status=QuestStatus.COLLECTED, collected_at__isnull=False, completed_at=None)
-        | Q(quest__status=QuestStatus.COMPLETED, completed_at__isnull=False),
-        quest_id=OuterRef("pk"), run_id=OuterRef("run_id"), released_at=None,
-        run__location_id=OuterRef("location_id"),
-    ).exclude(run__runner_id=F("quest__requester_id")).order_by("-accepted_at", "-pk")
+    current = linked_assignments().filter(quest_id=OuterRef("pk")).order_by("-accepted_at", "-pk")
     return Quest.objects.select_related("requester__profile", "run__runner__profile").annotate(
         current_assignment=Subquery(current.values("pk")[:1])
     )
@@ -31,6 +25,16 @@ def quests() -> QuerySet[Quest]:
 
 def quest_data(user: User, resource_id: UUID) -> dict:
     return QuestOutput(get_object_or_404(quests(), pk=resource_id, requester=user)).data
+
+
+def skipped_data(user: User, run: Run, resource_id: UUID) -> dict:
+    # A dismissal never grants access to later assignment, custody or history.
+    quest = get_object_or_404(
+        quests().exclude(requester=user), pk=resource_id, location_id=run.location_id,
+        status=QuestStatus.PENDING, on_hold=False, requester__in=eligible_students(),
+        skips__run=run, skips__run__runner=user,
+    )
+    return QuestOutput(quest).data
 
 
 def accepted_data(user: User, run: Run, resource_id: UUID) -> dict:
@@ -45,7 +49,10 @@ def mine(user: User, role: str) -> QuerySet[Quest]:
     if role == "requester":
         visible = Q(requester=user)
     elif role == "runner":
-        prior = Assignment.objects.filter(quest_id=OuterRef("pk"), run__runner=user)
+        prior = Assignment.objects.filter(
+            Q(release_reason="CANCELLED") | Q(returned_at__isnull=False),
+            quest_id=OuterRef("pk"), run__runner=user,
+        )
         visible = Q(run__runner=user) | (Q(status=QuestStatus.CANCELLED) & Exists(prior))
     else:
         raise ApiError("INVALID", "Choose a history view.", 400,

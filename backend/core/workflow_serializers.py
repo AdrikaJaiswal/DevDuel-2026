@@ -3,7 +3,7 @@
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from .models import ParcelSize, QuestStatus, RunStatus
+from .models import ParcelSize, QuestStatus, ReportReason, RunStatus
 from .serializers import PublicUserSerializer, StrictInputSerializer
 
 
@@ -86,3 +86,47 @@ class RunOutput(serializers.Serializer):
 class AddInput(StrictInputSerializer):
     runId = PublicId()
     expectedStatus = serializers.ChoiceField(choices=[QuestStatus.HELD, QuestStatus.PENDING])
+
+
+class CollectInput(StrictInputSerializer):
+    assignmentId = PublicId()
+    authorized = Consent()
+
+
+class EmptyInput(StrictInputSerializer):
+    """Only the empty JSON object is accepted."""
+
+
+class SkipInput(StrictInputSerializer):
+    runId = PublicId()
+
+
+class ReportInput(StrictInputSerializer):
+    reason = serializers.ChoiceField(
+        choices=ReportReason.choices, error_messages={"invalid_choice": "Choose a supported report reason."}
+    )
+
+
+class ReportReceipt(serializers.Serializer):
+    id = serializers.UUIDField()
+    status = serializers.ChoiceField(choices=["OPEN"])
+
+
+class Issuance(serializers.Serializer):
+    code = serializers.CharField(read_only=True, min_length=6, max_length=6)
+    expiresAt = serializers.DateTimeField(source="expires_at", read_only=True)
+
+
+class HandoverCode(serializers.RegexField):
+    def __init__(self):
+        super().__init__(r"\A[0-9]{6}\Z", trim_whitespace=False, write_only=True)
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class VerifyInput(StrictInputSerializer):
+    assignmentId = PublicId()
+    code = HandoverCode()
