@@ -1,4 +1,4 @@
-# Phase 1 decisions • 28 December 2026
+# Backend decisions • 28 December 2026
 
 ## Runtime and trust
 
@@ -22,4 +22,14 @@
 
 `GET /locations` returns up to 100 newest enabled locations. Counts are global per location, including the caller's run. `openRuns` counts unexpired OPEN runs with capacity remaining. `openSlots` sums those free slots. A valid HELD quest consumes one until a deadline, ACCEPTED and COLLECTED consume one regardless of the quest deadline. The two-query read filters stale holds without writing or granting reservations. Future writes must recompute under lock.
 
-Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Writes fail closed pending replay, transactional authorization and comms persistence. No Skip, Handover, Replay, Report, Event, Message or Notice tables yet. No worker or external deployment has been started.
+Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence and lifecycle services remain pending. No worker or external deployment has been started.
+
+## Phase 2A • shared transactions
+
+- `core.0002_mutation_replay` adds Replay only. A unique actor, HTTP method, path and UUID key serialize competing inserts using `select_for_update().get_or_create()` and its insert savepoint. The fingerprint is a domain-separated HMAC-SHA256 of canonical parsed JSON using Django's secret. Object order and transport whitespace are immaterial. Values and types matter. No request or response bodies, codes or credentials enter Replay.
+- A committed effect retains its UUID and 200/201 status for 24 hours. A changed body yields `409 KEY_REUSED`. Reauthorize and serialize the current resource on every matching retry, with fresh `serverTime`. The replay transaction rolls back any reader writes. At deadline equality the key is reusable, even before cleanup. `manage.py purge_replays` deletes expired metadata in batches and skips locked rows. No schedule is installed.
+- One outer transaction locks Replay, the current User and demo Profile, then the database session. Recheck student eligibility and session identity, expiry and auth hash. The account lock serializes the indexed count of committed chat sends across sessions and paths. Allow 20 in a rolling minute. Replays consume no additional sends. Excess returns `429 LIMITED` and `Retry-After`.
+- Discover visible rows first. Lock all affected Runs, then Quests, then Assignments in ascending UUID order per table. Re-read permissions, links, status, dispute and applicable deadlines after waits. A changed link, deadlock or serialization failure restarts the transaction at most twice with jitter, then returns 503. Known uniqueness races map to contract conflicts after rollback. New writes, side effects in the same database and replay metadata roll back together on errors.
+- For core `@mutation("workflow", status=201)` uses the same view interface as [comms](TEAMMATE_HANDOFF.md), plus mandatory `authorize_mutation(self, *, user, data, resource_id, **url_kwargs)`. Return an authorized model or raise. `resource_id` is `None` on first execution and the prior UUID on replay. Check current visibility on replay, without repeating creation preconditions. Use `owned_run(user=user, run_id=r, for_write=True)` or `owned_quest(user=user, quest_id=q, for_write=True)`. Omitting `for_write` gives an owner-scoped read.
+- For multi-row writes, instead call `core.access.lock_workflow(user=user, run_ids=..., quest_ids=..., assignment_ids=...)` once with discovered UUIDs. This locks only. Re-read and check ownership, linkage and business rules before writing. Raise `core.access.LinkChanged` if discovery is stale. Each mutation permits one lock set. The write helpers require the bound request actor inside mutation dispatch.
+- These interfaces support public UUID resource outcomes. Scope-specific creation quotas, transition rules, expiry reconciliation, secret issuance replay and durable failed-verification counters belong with their later services. Ordinary exceptions roll back. Do not use this success-only path to issue secrets or commit failed attempts.

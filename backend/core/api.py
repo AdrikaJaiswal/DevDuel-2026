@@ -72,13 +72,20 @@ def exception_handler(exc, context):
     return response
 
 
-def mutation(scope):
-    """Block non-auth writes until Phase 2 implements atomic replay and throttling."""
-    def decorate(view):
-        @wraps(view)
-        def blocked(*args, **kwargs):
-            raise unavailable()
+def mutation(scope: str, *, status: int | None = None):
+    """Guard a DRF POST handler returning a resource UUID. See TEAMMATE_HANDOFF.md."""
+    from .mutations import execute
 
-        return blocked
+    if status is None:
+        status = 201 if scope == "chat" else 200
+
+    def decorate(handler):
+        @wraps(handler)
+        def dispatch(view=None, request=None, **kwargs):
+            if view is None or request is None:
+                raise unavailable()
+            return execute(view, handler, request, kwargs, scope, status)
+
+        return dispatch
 
     return decorate
