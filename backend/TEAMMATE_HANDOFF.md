@@ -1,6 +1,6 @@
-# Comms handoff • Phase 1
+# Comms handoff • Phase 2A
 
-The foundation runs locally on `feature/pingo-foundation`. Wait for Karthikk to share the reviewed commit SHA before branching. The earlier license-only commit lacks the foundation.
+Phase 1 is merged. Phase 2A is local on `feature/pingo-core`. The write interfaces below require the integrated 2A changes. Check that `core.0002_mutation_replay` is applied with `.venv/bin/python manage.py showmigrations core` before testing them.
 
 ## Ownership and branch point
 
@@ -10,7 +10,7 @@ The foundation runs locally on `feature/pingo-foundation`. Wait for Karthikk to 
 |Comms teammate|`backend/comms/` including its tests and migrations, `backend/qa/` and `backend/docs/demo.md`|
 |Frontend team|UI and development proxy|
 
-After the commit is shared, fetch the agreed remote in your checkout, verify its SHA and branch from that SHA. Use `git fetch origin` and `git switch -c feature/pingo-comms <shared-sha>` if the shared branch is on your origin. Core continues separately on `feature/pingo-core`. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
+Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk to bring in the reviewed 2A changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
 
 ## Setup and checks
 
@@ -53,10 +53,48 @@ from core.api import ApiError, ok, mutation
 |`chat_assignment(*, user, quest_id, assignment_id, for_write=False)`|Returns the exact current Assignment with quest and run, or raises DRF NotFound for invisible, released, disputed, mismatched or closed access. Uncollected work requires a timely OPEN or LOCKED run. Collected custody can outlive run expiry.|
 |`ok(data, status=200)`|Returns a DRF Response with data and serverTime. Use 201 for a new message.|
 |`ApiError(code, message, status, fields=None)`|Raise for a contract error with a safe public message. The global handler supplies serverTime.|
-|`@mutation(scope)`|Currently returns 503 UNAVAILABLE by raising before the view body runs. Transactional replay, rate limits and permission rechecks come in Phase 2.|
+|`@mutation(scope, *, status=None)`|Decorate DRF APIView.post. Core validates input, locks and reauthorizes, calls the write handler only for a fresh intent and wraps the public result with `ok`.|
 |`comms.services.notify(*, recipient_id, kind, quest_id=None)`|Teammate replaces the explicit NotImplementedError with one Notice insert in the caller's transaction. Use the internal User PK and optional quest UUID. Propagate failures. Core will import inside services.|
 
-**Write gate.** `chat_assignment(..., for_write=True)` also raises 503 pending ordered locks and rechecks. Build model, pagination, authorization and service tests independently. Do not bypass either gate to make POSTs appear functional. When enabled, wrap sends and read acknowledgements in `@mutation`, use `Idempotency-Key` and enforce CSRF. Resolve writes inside the transaction. Derive sender from `request.user` and notify only the other participant with kind `MESSAGE` and no body.
+### Integrating a POST
+
+Keep the default student session authentication and permissions. Send the latest `X-CSRFToken` and a fresh UUID `Idempotency-Key` per intent. Retry with the same JSON and key. See [DECISIONS.md](DECISIONS.md) for replay and lock semantics. Use named URL captures `q` and `n` exactly as above.
+
+The following outlines the **future teammate view methods**. The serializers, models and persistence functions belong to comms. The executable test doubles in `tests/test_mutations.py` demonstrate both interfaces without adding routes to the app.
+
+~~~python
+from django.shortcuts import get_object_or_404
+from core.api import mutation
+from core.serializers import StrictInputSerializer
+
+# Inside the message APIView
+serializer_class = SendInput  # StrictInputSerializer with assignmentId (UUID) and body
+
+@mutation("chat")
+def post(self, request, q, *, data, access):
+    # access is the locked Assignment. Persist the message and notify together.
+    return save_message_and_notify(assignment=access, sender=request.user, body=data["body"]).pk
+
+def mutation_data(self, *, user, access, resource_id):
+    row = get_object_or_404(Message, pk=resource_id, assignment=access, sender=user)
+    return MessageSerializer(row).data
+
+# Inside the read acknowledgement APIView
+serializer_class = StrictInputSerializer  # accepts {}
+notice_queryset = Notice.objects.all()
+
+@mutation("notice.read")
+def post(self, request, n, *, data, access):
+    mark_read_once(access)  # access is the recipient's locked Notice
+    return access.pk
+
+def mutation_data(self, *, user, access, resource_id):
+    return NoticeSerializer(access).data
+~~~
+
+- `chat` returns 201. Core calls `chat_assignment(user=request.user, quest_id=q, assignment_id=data["assignmentId"], for_write=True)` on first use **and replay**. Use the provided row directly. Derive the other internal participant from `access.quest.requester_id` and `access.run.runner_id`. Insert a `MESSAGE` Notice with no message text in the same transaction.
+- `notice.read` returns 200. Core filters `notice_queryset` by `pk=n, recipient_id=request.user.pk` and locks the match. Unknown and invisible resources return 404. Set the read timestamp only if missing, including across distinct intents.
+- Keep serializers and `mutation_data` read-only. Return a public dict containing the exact `id`. Raise `NotFound` or use Django's `get_object_or_404` if a prior resource is gone. The handler returns a UUID, never a Response. Propagate persistence failures. Core owns the outer transaction and lock order. Do not decorate dispatch, add another outer transaction, acquire the same lock set again or send external effects inside a retriable handler.
 
 ## Data and test cases
 

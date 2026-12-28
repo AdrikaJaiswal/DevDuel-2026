@@ -1,0 +1,236 @@
+"""Transactional POST dispatch. No request bodies or response snapshots in Replay."""
+
+import json
+import random
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import timedelta
+from math import ceil
+from uuid import UUID
+
+from django.contrib.auth import HASH_SESSION_KEY, SESSION_KEY
+from django.contrib.auth.models import User
+from django.contrib.sessions.models import Session
+from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import Model
+from django.db.models.functions import Now
+from django.utils import timezone
+from django.utils.crypto import constant_time_compare, salted_hmac
+from rest_framework.exceptions import NotAuthenticated, Throttled
+from rest_framework.renderers import JSONRenderer
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .access import LinkChanged, _writing_as, chat_assignment, owned_notice
+from .api import ApiError, ok, unavailable
+from .authentication import StudentSessionAuthentication, is_student
+from .models import Replay
+from .serializers import StrictInputSerializer
+
+RETENTION = timedelta(hours=24)
+CHAT_PERIOD = timedelta(minutes=1)
+CHAT_LIMIT = 20
+CONFLICTS = {
+    "one_live_run": ("RUN_EXISTS", "You already have a live run."),
+    "one_live_quest": ("DUPLICATE", "You already have a live request."),
+    "one_live_label": ("DUPLICATE", "That parcel label is unavailable."),
+    "one_active_assignment": ("TAKEN", "This request has already been accepted."),
+}
+
+
+@dataclass(frozen=True)
+class _Intent:
+    key: UUID
+    digest: str
+    scope: str
+    status: int
+
+
+def _intent(request: Request, scope: str, status: int) -> _Intent:
+    value = request.headers.get("Idempotency-Key", "")
+    try:
+        key = UUID(value)
+        if str(key) != value.lower():
+            raise ValueError
+    except ValueError:
+        raise ApiError(
+            "INVALID", "A UUID Idempotency-Key is required.", 400,
+            {"Idempotency-Key": "Supply a UUID for this intent."},
+        ) from None
+    if not isinstance(request.data, dict):
+        raise ApiError("INVALID", "Expected a JSON object.", 400)
+    try:
+        body = json.dumps(request.data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, RecursionError):
+        raise ApiError("INVALID", "Invalid JSON body.", 400) from None
+    digest = salted_hmac("pingo.replay.v1", body, algorithm="sha256").hexdigest()
+    return _Intent(key, digest, scope, status)
+
+
+def _locked_actor(request: Request) -> User:
+    # NO KEY UPDATE serializes each actor's quota without blocking foreign keys
+    # from another participant's concurrent transaction.
+    actor = (
+        User.objects.select_related("profile")
+        .select_for_update(no_key=True)
+        .filter(pk=request.user.pk, profile__is_demo=True)
+        .first()
+    )
+    if not is_student(actor):
+        raise NotAuthenticated()
+    session = Session.objects.select_for_update().filter(
+        pk=request.session.session_key, expire_date__gt=Now()
+    ).first()
+    if not session or session.expire_date <= timezone.now():
+        raise NotAuthenticated()
+    auth = session.get_decoded()
+    if auth.get(SESSION_KEY) != str(actor.pk) or not constant_time_compare(
+        auth.get(HASH_SESSION_KEY, ""), actor.get_session_auth_hash()
+    ):
+        raise NotAuthenticated()
+    return actor
+
+
+def _limit_chat(actor: User) -> None:
+    # The actor lock protects this count across paths and across browser sessions.
+    # Only committed sends count. Retries, denials and rollbacks add no sends.
+    now = timezone.now()
+    recent = Replay.objects.filter(
+        actor=actor, scope="chat", status__isnull=False, created_at__gt=now - CHAT_PERIOD
+    ).order_by("-created_at").values_list("created_at", flat=True)
+    cutoff = next(iter(recent[CHAT_LIMIT - 1:CHAT_LIMIT]), None)
+    if cutoff is not None:
+        raise Throttled(wait=ceil((cutoff + CHAT_PERIOD - now).total_seconds()))
+
+
+def _authorize(
+    view: APIView, scope: str, actor: User, data: dict, kwargs: dict, resource_id: UUID | None
+) -> Model:
+    if scope == "chat":
+        if "q" not in kwargs or "assignmentId" not in data:
+            raise unavailable()
+        return chat_assignment(
+            user=actor, quest_id=kwargs["q"], assignment_id=data["assignmentId"], for_write=True
+        )
+    if scope == "notice.read":
+        if "n" not in kwargs or not hasattr(view, "notice_queryset"):
+            raise unavailable()
+        return owned_notice(user=actor, notices=view.notice_queryset, notice_id=kwargs["n"])
+    if not callable(getattr(view, "authorize_mutation", None)):
+        raise unavailable()
+    access = view.authorize_mutation(user=actor, data=data, resource_id=resource_id, **kwargs)
+    if not isinstance(access, Model):
+        raise unavailable()
+    return access
+
+
+def _present(
+    view: APIView, actor: User, access: Model, resource_id: UUID, status: int
+) -> Response:
+    data = view.mutation_data(user=actor, access=access, resource_id=resource_id)
+    if not isinstance(data, dict) or str(data.get("id")) != str(resource_id):
+        raise unavailable()
+    # Only public resource representations are supported. Never cache a response.
+    if data.keys() & {"code", "password", "csrfToken"}:
+        raise unavailable()
+    # Evaluate any lazy serializer values before releasing locks or committing.
+    return ok(json.loads(JSONRenderer().render(data)), status=status)
+
+
+@transaction.atomic(durable=True)
+def _attempt(
+    view: APIView, handler: Callable, request: Request, kwargs: dict, intent: _Intent
+) -> Response:
+    # get_or_create uses a savepoint for the unique insert race. Its fallback
+    # SELECT retains FOR UPDATE on a concurrent winner.
+    record, created = Replay.objects.select_for_update().get_or_create(
+        actor_id=request.user.pk,
+        method=request.method,
+        path=request.path_info,
+        key=intent.key,
+        defaults={
+            "scope": intent.scope,
+            "fingerprint": intent.digest,
+            "expires_at": timezone.now() + RETENTION,
+        },
+    )
+    actor = _locked_actor(request)
+    request.user = actor
+    replaying = not created and record.expires_at > timezone.now()
+    if replaying:
+        if not constant_time_compare(record.fingerprint, intent.digest):
+            raise ApiError("KEY_REUSED", "This key was used for another request.", 409)
+        if record.scope != intent.scope or not record.resource_id or not record.status:
+            raise unavailable()
+
+    form = view.serializer_class(data=request.data, context={"request": request})
+    form.is_valid(raise_exception=True)
+    data = form.validated_data
+    with _writing_as(actor):
+        access = _authorize(
+            view, intent.scope, actor, data, kwargs, record.resource_id if replaying else None
+        )
+        if replaying:
+            result = _present(view, actor, access, record.resource_id, record.status)
+            # Accidental writes or on_commit hooks in a reader cannot escape.
+            transaction.set_rollback(True)
+            return result
+        if intent.scope == "chat":
+            _limit_chat(actor)
+        resource_id = handler(view, request, data=data, access=access, **kwargs)
+        if not isinstance(resource_id, UUID):
+            raise unavailable()
+        if intent.scope == "notice.read" and resource_id != access.pk:
+            raise unavailable()
+        result = _present(view, actor, access, resource_id, intent.status)
+        record.scope = intent.scope
+        record.fingerprint = intent.digest
+        record.status = intent.status
+        record.resource_id = resource_id
+        record.created_at = timezone.now()
+        record.expires_at = record.created_at + RETENTION
+        record.save()
+        return result
+
+
+def execute(
+    view: APIView, handler: Callable, request: Request, kwargs: dict, scope: str, status: int
+) -> Response:
+    if request.method != "POST" or scope not in {"chat", "notice.read", "workflow"}:
+        raise unavailable()
+    if (scope == "chat" and status != 201) or (scope == "notice.read" and status != 200):
+        raise unavailable()
+    if not isinstance(request.successful_authenticator, StudentSessionAuthentication):
+        raise NotAuthenticated()
+    if not is_student(request.user):
+        raise NotAuthenticated()
+    if status not in (200, 201) or not callable(getattr(view, "mutation_data", None)):
+        raise unavailable()
+    serializer = getattr(view, "serializer_class", None)
+    if not isinstance(serializer, type) or not issubclass(serializer, StrictInputSerializer):
+        raise unavailable()
+
+    intent = _intent(request, scope, status)
+    original = request.user
+    for attempt in range(3):
+        try:
+            return _attempt(view, handler, request, kwargs, intent)
+        except IntegrityError as exc:
+            # Translate only known unique conflicts, after leaving the broken transaction.
+            diagnostic = getattr(exc.__cause__, "diag", None)
+            conflict = CONFLICTS.get(getattr(diagnostic, "constraint_name", None))
+            if not conflict:
+                raise
+            raise ApiError(*conflict, status=409) from None
+        except OperationalError as exc:
+            if getattr(exc.__cause__, "sqlstate", None) not in ("40P01", "40001"):
+                raise
+        except LinkChanged:
+            pass  # Re-discover the entire lock set outside the failed transaction.
+        finally:
+            request.user = original
+        if attempt < 2:
+            time.sleep(random.uniform(0.005, 0.025) * (attempt + 1))
+    raise unavailable()

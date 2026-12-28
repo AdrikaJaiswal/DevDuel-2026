@@ -187,3 +187,37 @@ class LoginWindow(models.Model):
 
     key = models.CharField(primary_key=True, max_length=64)
     attempts = ArrayField(models.DateTimeField(), size=5, default=list)
+
+
+class Replay(PublicRecord):
+    """One transaction claims an intent and records only its public resource and status."""
+
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    method = models.CharField(max_length=8)
+    path = models.CharField(max_length=255)
+    key = models.UUIDField()
+    fingerprint = models.CharField(max_length=64)
+    scope = models.CharField(max_length=32)
+    status = models.PositiveSmallIntegerField(null=True)
+    resource_id = models.UUIDField(null=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["actor", "method", "path", "key"], name="unique_mutation_intent"
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True, resource_id__isnull=True)
+                    | Q(status__isnull=False, status__in=[200, 201], resource_id__isnull=False)
+                ),
+                name="replay_outcome_pair",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__gt=F("created_at")), name="replay_expiry"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["actor", "scope", "created_at"], name="replay_actor_window"),
+        ]
