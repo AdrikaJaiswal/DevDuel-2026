@@ -44,7 +44,9 @@ jobs:
           import os, secrets
           with open(os.environ["GITHUB_ENV"], "a") as env:
               for name in ("SECRET_KEY", "HANDOVER_SECRET"):
-                  print(f"{name}={secrets.token_urlsafe(48)}", file=env)
+                  value = secrets.token_urlsafe(48)
+                  print(f"::add-mask::{value}")
+                  print(f"{name}={value}", file=env)
           PY
       - name: Check schema and test against PostgreSQL
         working-directory: backend
@@ -55,3 +57,16 @@ jobs:
           python3.11 manage.py migrate --check
           python3.11 manage.py spectacular --validate --fail-on-warn --file /dev/null
           python3.11 manage.py test
+      - name: Check production settings and static manifest locally
+        working-directory: backend
+        env:
+          DEBUG: "false"
+          DEMO_MODE: "false"
+          ALLOWED_HOSTS: api.example.invalid
+          CSRF_TRUSTED_ORIGINS: https://api.example.invalid
+          TRUST_PROXY_HTTPS: "true"
+          HSTS_PRELOAD: "true"
+        run: |
+          bash -n build.sh
+          python3.11 manage.py check --deploy --fail-level WARNING
+          python3.11 manage.py collectstatic --noinput --verbosity 0
