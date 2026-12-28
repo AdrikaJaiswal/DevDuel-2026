@@ -1,14 +1,9 @@
-# First work session
+# PINGO backend entry point
 
-For an existing checkout, start with [CURRENT_STATE.md](CURRENT_STATE.md) and [TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md). The initial prompts below describe the original build order. Deployment is still pending.
+Read [AGENTS.md](../AGENTS.md) and [CURRENT_STATE.md](CURRENT_STATE.md) first. Inspect the working tree before editing. The 21 core operations are implemented locally. The two message and two notification operations remain with comms. Deployment is pending.
 
-Unpack into a temporary folder. Compare against the actual checkout. Merge any existing AGENTS.md and respect actual frontend directory casing. Preserve existing work. If paths change, update check_contract.py and references together. Commit the baseline on a fresh branch. Share CONTRACT.md immediately.
-
-## Karthikk → Codex
-
-Read AGENTS.md and the three backend design files. Inspect the existing frontend and Git state. Work only on foundation and core. First deliver a runnable Python 3.11 Django project with locked dependencies, PostgreSQL settings, .env.example, migrations, seeded synthetic students, staff separation, CSRF-protected session login and logout, health, locations, comms app skeleton and interfaces in Bible §7. Document local startup. Verify in two sessions. Stop at a clean shared commit for the comms branch before further schema changes. Report any missing hosting access. Never overwrite the frontend or commit credentials.
-
-Next implement the open-request vertical slice and targeted holds. Use the contract unchanged. Write independent PostgreSQL race tests before calling capacity complete. Add expiry reconciliation, replay, privacy, code verification and audited staff resolution. Verify on staging. List any endpoint still stubbed. Do not mark started work as done.
+- **Frontend** — Follow [setup](CURRENT_STATE.md#setup-and-startup) with a dedicated local database. Use the [same-origin proxy and pickup example](CURRENT_STATE.md#frontend-integration) in separate browser profiles. The repeatable seed creates students and locations only. For a scenario that leaves development rows untouched, run `.venv/bin/python manage.py test tests.test_workflow_http tests.test_report_http` in `backend/` against disposable PostgreSQL.
+- **Karthikk** — Review the teammate’s Notice migration and transactional insert first. Follow [the integration sequence](TEAMMATE_HANDOFF.md#pickup-integration) and [release checks](DEPLOYMENT.md). Keep the two [contract](CONTRACT.md) copies identical.
 
 ## Teammate → coding assistant
 

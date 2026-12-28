@@ -3,11 +3,10 @@ from django.db import DatabaseError, connection
 from django.middleware.csrf import get_token, rotate_token
 from drf_spectacular.utils import OpenApiExample, extend_schema
 from rest_framework.permissions import AllowAny
-from rest_framework.views import APIView
 
 from . import schema
 from .access import public_user
-from .api import ApiError, ok, unavailable
+from .api import ApiError, CoreView, ok, unavailable
 from .authentication import is_student
 from .serializers import LoginSerializer, LogoutSerializer
 from .services import limit_login, location_summaries
@@ -18,12 +17,12 @@ def session_response(request):
     return ok({"user": user, "csrfToken": get_token(request)})
 
 
-class HealthView(APIView):
+class HealthView(CoreView):
     permission_classes = [AllowAny]
     authentication_classes = []
 
     @extend_schema(summary="Check database readiness",
-                   responses=schema.responses(schema.HEALTH, {"ok": True}, 503))
+                   responses=schema.responses(schema.HEALTH, {"ok": True}, 400, 503))
     def get(self, request):
         try:
             with connection.cursor() as cursor:
@@ -35,16 +34,16 @@ class HealthView(APIView):
         return ok({"ok": True})
 
 
-class SessionView(APIView):
+class SessionView(CoreView):
     permission_classes = [AllowAny]
 
     @extend_schema(summary="Bootstrap CSRF or resume a student session",
-                   responses=schema.responses(schema.SESSION, schema.ANONYMOUS, 503))
+                   responses=schema.responses(schema.SESSION, schema.ANONYMOUS, 400, 503))
     def get(self, request):
         return session_response(request)
 
 
-class LoginView(APIView):
+class LoginView(CoreView):
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -72,7 +71,7 @@ class LoginView(APIView):
         return session_response(request)
 
 
-class LogoutView(APIView):
+class LogoutView(CoreView):
     permission_classes = [AllowAny]
 
     @extend_schema(
@@ -89,13 +88,13 @@ class LogoutView(APIView):
         return session_response(request)
 
 
-class LocationsView(APIView):
+class LocationsView(CoreView):
     @extend_schema(
         summary="List enabled pickup locations and currently available capacity",
         responses=schema.responses(schema.LOCATIONS, [
             {"id": "a101a101-1234-4134-9123-000000000001", "name": "Main Gate",
              "openRuns": 0, "openSlots": 0},
-        ], 401, 503),
+        ], 400, 401, 503),
     )
     def get(self, request):
         return ok(location_summaries())

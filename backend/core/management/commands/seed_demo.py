@@ -11,10 +11,18 @@ from core.models import Location, Profile
 class Command(BaseCommand):
     help = "Create missing synthetic students and locations. Never reset existing passwords."
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--allow-production", action="store_true",
+            help="Explicitly authorize seeding an approved hosted demo when DEBUG is off.",
+        )
+
     @transaction.atomic
     def handle(self, *args, **options):
         if not settings.DEMO_MODE:
             raise CommandError("Set DEMO_MODE=true to seed synthetic accounts.")
+        if not settings.DEBUG and not options["allow_production"]:
+            raise CommandError("Refusing non-development seeding without --allow-production.")
         User = get_user_model()
         students = locations = 0
         for username, alias in settings.DEMO_STUDENTS.items():

@@ -2,12 +2,15 @@
 
 from functools import wraps
 
+from django.conf import settings
 from django.db import InterfaceError, OperationalError
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import exceptions
+from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
-from rest_framework.views import exception_handler as drf_exception_handler
+from rest_framework.utils import json
+from rest_framework.views import APIView, exception_handler as drf_exception_handler
 
 from .authentication import CsrfDenied
 
@@ -39,6 +42,40 @@ def unavailable():
     return ApiError("UNAVAILABLE", "Service temporarily unavailable.", 503)
 
 
+def _unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+class StrictJSONParser(JSONParser):
+    """Reject ambiguous objects before validation and replay fingerprinting."""
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+        raw = stream.read(limit + 1) if limit is not None else stream.read()
+        if limit is not None and len(raw) > limit:
+            raise exceptions.ParseError()
+        try:
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            raise exceptions.ParseError() from None
+
+
+class CoreView(APIView):
+    parser_classes = [StrictJSONParser]
+    accepts_query = False
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if request.query_params and not (self.accepts_query and request.method in ("GET", "HEAD")):
+            raise ApiError("INVALID", "Unexpected query parameters.", 400)
+        # DRF otherwise converts a missing request body into an empty dict.
+        if request.method == "POST" and hasattr(self, "post") and request.stream is None:
+            raise ApiError("INVALID", "Expected a JSON object.", 400)
+
+
 def exception_handler(exc, context):
     if isinstance(exc, (OperationalError, InterfaceError)):
         exc = unavailable()
@@ -51,6 +88,8 @@ def exception_handler(exc, context):
         body = error_body("CSRF", "Refresh the session and try again.")
     elif isinstance(exc, exceptions.Throttled):
         body = error_body("LIMITED", "Too many attempts. Try again later.")
+        if exc.wait == 0:  # Replaying a recorded denial after its block elapsed.
+            response["Retry-After"] = "0"
     elif isinstance(exc, (Http404, exceptions.NotFound)):
         body = error_body("NOT_FOUND", "Resource not found.")
     elif response.status_code == 401:
