@@ -111,3 +111,49 @@ class WorkflowHTTP(LiveServerTestCase):
         self.assertEqual(outsider.api(path, expected=404), "NOT_FOUND")
         for browser in (requester, runner, outsider):
             self.assertIsNone(browser.api("auth/logout", {})["user"])
+
+    def test_lifecycle_and_handover_after_abort(self):
+        self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
+        gate = Location.objects.create(name="Test Gate")
+        a, b, runner = [self.login(name) for name in ("requester_1", "requester_2", "runner_1")]
+        run = runner.api("runs", ping_body(gate, capacity=1), 201, key=uuid4())
+        rid = run["id"]
+        held = a.api("quests", ask_body(gate, runId=rid), 201, key=uuid4())
+        path = f"quests/{held['id']}"
+        self.assertEqual(b.api(f"runs/{rid}/abort", {}, 404, key=uuid4()), "NOT_FOUND")
+        self.assertEqual(a.api("locations")[0]["openSlots"], 0)
+        pending = runner.api(path + "/skip", {"runId": rid}, key=uuid4())
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(runner.api(f"runs/{rid}/candidates"), [])
+        self.assertEqual(a.api("locations")[0]["openSlots"], 1)
+        other = b.api("runs", ping_body(gate, capacity=1), 201, key=uuid4())
+        self.assertEqual(b.api(f"runs/{other['id']}/candidates"), [pending])
+        b.api(path + "/accept", {"runId": other["id"], "expectedStatus": "PENDING"}, key=uuid4())
+        self.assertEqual(runner.api(path + "/cancel", {}, 404, key=uuid4()), "NOT_FOUND")
+        cancelled = a.api(path + "/cancel", {}, key=uuid4())
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertEqual(b.api("quests/mine?as=runner"), [cancelled])
+        self.assertEqual(b.api(path, expected=404), "NOT_FOUND")
+        self.assertEqual(a.api("locations")[0]["openSlots"], 2)
+
+        quest = b.api("quests", ask_body(gate, parcelRef="PKG-NEXT"), 201, key=uuid4())
+        path = f"quests/{quest['id']}"
+        accepted = runner.api(path + "/accept", {"runId": rid, "expectedStatus": "PENDING"}, key=uuid4())
+        link = {"assignmentId": accepted["assignmentId"]}
+        locked = runner.api(f"runs/{rid}/lock", {}, key=uuid4())
+        self.assertEqual((locked["status"], locked["available"]), ("LOCKED", 0))
+        runner.api(path + "/collect", link | {"authorized": True}, key=uuid4())
+        issued = b.api(path + "/code", {}, key=uuid4())
+        abort_key = uuid4()
+        aborted = runner.api(f"runs/{rid}/abort", {}, key=abort_key)
+        self.assertEqual(aborted["status"], "ABORTED")
+        self.assertEqual(runner.api(f"runs/{rid}/abort", {}, key=abort_key), aborted)
+        self.assertEqual(b.api(path + "/cancel", {}, 409, key=uuid4()), "INVALID_STATE")
+        self.assertTrue(runner.api(path)["canChat"])
+        completed = runner.api(path + "/verify", link | {"code": issued["code"]}, key=uuid4())
+        self.assertEqual(completed["status"], "COMPLETED")
+        self.assertFalse(b.api(path)["canChat"])
+        self.assertEqual(runner.api("runs/mine"), [aborted])
+        self.assertEqual(a.api("locations")[0]["openSlots"], 1)
+        for browser in (a, b, runner):
+            self.assertIsNone(browser.api("auth/logout", {})["user"])

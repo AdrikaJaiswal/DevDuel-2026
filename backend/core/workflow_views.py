@@ -7,8 +7,8 @@ from rest_framework.views import APIView
 from . import custody, schema, workflow_reads as reads, workflows
 from .api import ApiError, mutation, ok
 from .workflow_serializers import (
-    AddInput, AskInput, CollectInput, Issuance, IssueInput, PingInput, PublicId, QuestDetail,
-    QuestOutput, RunOutput, VerifyInput,
+    AddInput, AskInput, CollectInput, EmptyInput, Issuance, PingInput, PublicId, QuestDetail,
+    QuestOutput, RunOutput, SkipInput, VerifyInput,
 )
 
 KEY = OpenApiParameter(
@@ -16,6 +16,7 @@ KEY = OpenApiParameter(
     description="Fresh UUID per intent. Reuse it and the original body when retrying.",
 )
 WRITE = [schema.CSRF, KEY]
+EMPTY = {"application/json": {"type": "object", "additionalProperties": False}}
 QUEST = schema.envelope("QuestResponse", "data", QuestOutput())
 QUESTS = schema.envelope("QuestListResponse", "data", QuestOutput(many=True))
 DETAIL = schema.envelope("QuestDetailResponse", "data", QuestDetail())
@@ -137,7 +138,7 @@ class CandidatesView(APIView):
 
 class AddView(APIView):
     serializer_class = AddInput
-    authorize_mutation = staticmethod(workflows.prepare_add)
+    authorize_mutation = staticmethod(workflows.prepare_candidate)
 
     @extend_schema(
         summary="Accept a pending request or convert your own reservation",
@@ -186,7 +187,7 @@ class CollectView(RunnerCustodyView):
 
 
 class CodeView(APIView):
-    serializer_class = IssueInput
+    serializer_class = EmptyInput
     authorize_mutation = staticmethod(custody.prepare_issue)
 
     @extend_schema(
@@ -196,7 +197,7 @@ class CodeView(APIView):
             "A new key may replace it after 30 seconds. Replacement preserves failed attempts."
         ),
         parameters=[*WRITE, schema.RETRY],
-        request={"application/json": {"type": "object", "additionalProperties": False}},
+        request=EMPTY,
         responses=responses(schema.envelope("IssuanceResponse", "data", Issuance()), errors={
             403: "CSRF", 409: "INVALID_STATE, ON_HOLD, CODE_ALREADY_ISSUED, KEY_REUSED",
             429: "LIMITED",
@@ -228,3 +229,84 @@ class VerifyView(RunnerCustodyView):
         return custody.verify(
             request.user, access, data["code"], UUID(request.headers["Idempotency-Key"])
         )
+
+
+RUN_ACTION = responses(RUN, errors={
+    403: "CSRF", 409: "INVALID_STATE, KEY_REUSED", 410: "EXPIRED",
+})
+
+
+class RunActionView(APIView):
+    serializer_class = EmptyInput
+    authorize_mutation = staticmethod(workflows.prepare_run)
+
+    def mutation_data(self, *, user, access, resource_id):
+        return reads.run_data(user, resource_id)
+
+
+class LockView(RunActionView):
+    @extend_schema(
+        summary="Stop intake and release holds, preserving accepted pickups",
+        description="Only the owner of an open run can lock it. An empty locked run closes.",
+        parameters=WRITE, request=EMPTY, responses=RUN_ACTION,
+    )
+    @mutation("lock")
+    def post(self, request, r: UUID, *, data, access):
+        return workflows.stop_intake(
+            user=request.user, run=access, abort=False, request_id=UUID(request.headers["Idempotency-Key"])
+        )
+
+
+class AbortView(RunActionView):
+    @extend_schema(
+        summary="End an open or locked run and release uncollected pickups",
+        description="Owner only. Collected or protected work stays linked.",
+        parameters=WRITE, request=EMPTY, responses=RUN_ACTION,
+    )
+    @mutation("abort")
+    def post(self, request, r: UUID, *, data, access):
+        return workflows.stop_intake(
+            user=request.user, run=access, abort=True, request_id=UUID(request.headers["Idempotency-Key"])
+        )
+
+
+class SkipView(APIView):
+    serializer_class = SkipInput
+    authorize_mutation = staticmethod(workflows.prepare_candidate)
+
+    @extend_schema(
+        summary="Dismiss a candidate for this run and release its reservation",
+        parameters=WRITE, request=SkipInput,
+        responses=responses(QUEST, errors={
+            403: "CSRF, SELF, FORBIDDEN",
+            409: "TAKEN, FULL, CLOSED, INVALID_STATE, ON_HOLD, KEY_REUSED", 410: "EXPIRED",
+        }),
+    )
+    @mutation("skip")
+    def post(self, request, q: UUID, *, data, access):
+        return workflows.skip(
+            user=request.user, run=access, quest_id=q, request_id=UUID(request.headers["Idempotency-Key"])
+        )
+
+    def mutation_data(self, *, user, access, resource_id):
+        return reads.skipped_data(user, access, resource_id)
+
+
+class CancelView(APIView):
+    serializer_class = EmptyInput
+    authorize_mutation = staticmethod(workflows.prepare_cancel)
+
+    @extend_schema(
+        summary="Cancel your pending, held or accepted request before collection",
+        parameters=WRITE, request=EMPTY, responses=responses(QUEST, errors={
+            403: "CSRF", 409: "INVALID_STATE, ON_HOLD, KEY_REUSED", 410: "EXPIRED",
+        }),
+    )
+    @mutation("cancel")
+    def post(self, request, q: UUID, *, data, access):
+        return workflows.cancel(
+            user=request.user, quest=access, request_id=UUID(request.headers["Idempotency-Key"])
+        )
+
+    def mutation_data(self, *, user, access, resource_id):
+        return reads.quest_data(user, resource_id)

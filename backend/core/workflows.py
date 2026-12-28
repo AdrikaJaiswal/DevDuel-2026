@@ -10,13 +10,13 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
-from .access import LinkChanged, _require_writer, lock_workflow, owned_run
+from .access import LinkChanged, _require_writer, lock_workflow, owned_quest, owned_run
 from .api import ApiError, unavailable
 from .authentication import is_student
-from .expiry import reconcile_locked
+from .expiry import end_assignments, reconcile_locked, release_locked
 from .models import LIVE_QUESTS, LIVE_RUNS, Assignment, Location, Quest, QuestStatus, Run, RunStatus, Skip
 from .services import with_availability
-from .transitions import record
+from .transitions import finish_if_empty, record
 
 
 def _lock(
@@ -137,7 +137,7 @@ def ping(*, user: User, data: dict, location: Location, request_id: UUID) -> UUI
     return run.pk
 
 
-def prepare_add(*, user: User, data: dict, resource_id: UUID | None, q: UUID) -> Run:
+def prepare_candidate(*, user: User, data: dict, resource_id: UUID | None, q: UUID) -> Run:
     if resource_id is not None and resource_id != q:
         raise NotFound()
     run = owned_run(user=user, run_id=data["runId"])
@@ -149,16 +149,17 @@ def prepare_add(*, user: User, data: dict, resource_id: UUID | None, q: UUID) ->
     return current
 
 
-def add(*, user: User, data: dict, run: Run, quest_id: UUID, request_id: UUID) -> UUID:
+def _candidate(
+    user: User, run: Run, quest_id: UUID, at: datetime, expected: str | None = None,
+) -> Quest:
     _require_locks(user)
-    at = timezone.now()
     run = _open_run(run.pk, at)
     if run.runner_id != user.pk:
         raise NotFound()
     _enabled(run.location)
     quest = Quest.objects.select_related("requester__profile").get(pk=quest_id)
     if quest.requester_id == user.pk:
-        raise ApiError("SELF", "You cannot accept your own request.", 403)
+        raise ApiError("SELF", "You cannot act on your own pickup as runner.", 403)
     if quest.location_id != run.location_id:
         raise ApiError("INVALID", "Run and pickup location must match.", 400,
                        {"runId": "Choose a run at this location."})
@@ -171,7 +172,9 @@ def add(*, user: User, data: dict, run: Run, quest_id: UUID, request_id: UUID) -
         held and quest.run_id != run.pk
     ):
         raise ApiError("TAKEN", "This request is no longer available.", 409)
-    if quest.status != data["expectedStatus"]:
+    if quest.status not in (QuestStatus.PENDING, QuestStatus.HELD) or (
+        expected is not None and quest.status != expected
+    ):
         raise ApiError("INVALID_STATE", "Request changed. Refresh candidates.", 409)
     if quest.expires_at <= at or (held and quest.hold_until <= at):
         raise ApiError("EXPIRED", "This request or its reservation has expired.", 410)
@@ -181,6 +184,12 @@ def add(*, user: User, data: dict, run: Run, quest_id: UUID, request_id: UUID) -
         raise ApiError("INVALID_STATE", "Already skipped on this run.", 409)
     if not held:
         _require_slot(run)
+    return quest
+
+
+def add(*, user: User, data: dict, run: Run, quest_id: UUID, request_id: UUID) -> UUID:
+    at = timezone.now()
+    quest = _candidate(user, run, quest_id, at, data["expectedStatus"])
     previous = quest.status
     quest.status = QuestStatus.ACCEPTED
     quest.run = run
@@ -192,4 +201,90 @@ def add(*, user: User, data: dict, run: Run, quest_id: UUID, request_id: UUID) -
         quest_id=quest.pk, run_id=run.pk, request_id=request_id,
         recipient_id=quest.requester_id, kind="ACCEPTED",
     ).save()
+    return quest.pk
+
+
+def skip(*, user: User, run: Run, quest_id: UUID, request_id: UUID) -> UUID:
+    at = timezone.now()
+    quest = _candidate(user, run, quest_id, at)
+    Skip.objects.create(run=run, quest=quest)
+    if quest.status == QuestStatus.HELD:
+        release_locked([quest], at, actor_id=user.pk, request_id=request_id,
+                       reason="SKIPPED", action="SKIP")
+    else:
+        record(
+            actor_id=user.pk, action="SKIP", old_status=quest.status, new_status=quest.status,
+            quest_id=quest.pk, run_id=run.pk, request_id=request_id,
+        ).save()
+    return quest.pk
+
+
+def prepare_run(*, user: User, data: dict, resource_id: UUID | None, r: UUID) -> Run:
+    if resource_id is not None and resource_id != r:
+        raise NotFound()
+    run = owned_run(user=user, run_id=r)
+    _lock(user, links={}, runs=[run.pk])
+    return owned_run(user=user, run_id=r)
+
+
+def stop_intake(*, user: User, run: Run, abort: bool, request_id: UUID) -> UUID:
+    """Lock releases holds only. Abort also releases uncollected, unprotected assignments."""
+    _require_locks(user)
+    if run.runner_id != user.pk:
+        raise NotFound()
+    at = timezone.now()
+    if run.status == RunStatus.EXPIRED or (run.status in LIVE_RUNS and run.expires_at <= at):
+        raise ApiError("EXPIRED", "This run has expired.", 410)
+    if run.status != RunStatus.OPEN and not (abort and run.status == RunStatus.LOCKED):
+        raise ApiError("INVALID_STATE", "This run cannot make that transition.", 409)
+
+    previous = run.status
+    run.status = RunStatus.ABORTED if abort else RunStatus.LOCKED
+    run.ended_at = at if abort else None
+    run.save(update_fields=["status", "ended_at"])
+    record(
+        actor_id=user.pk, action="ABORT" if abort else "LOCK", old_status=previous,
+        new_status=run.status, run_id=run.pk, request_id=request_id,
+    ).save()
+    states = [QuestStatus.HELD, QuestStatus.ACCEPTED] if abort else [QuestStatus.HELD]
+    release_locked(
+        list(run.quests.filter(status__in=states, on_hold=False).order_by("pk")),
+        at, actor_id=user.pk, request_id=request_id, reason="RUN_ABORTED" if abort else "RUN_LOCKED",
+    )
+    finish_if_empty(run, actor_id=user.pk, at=at, request_id=request_id)
+    return run.pk
+
+
+def prepare_cancel(*, user: User, data: dict, resource_id: UUID | None, q: UUID) -> Quest:
+    if resource_id is not None and resource_id != q:
+        raise NotFound()
+    prior = owned_quest(user=user, quest_id=q)
+    _lock(user, links={q: prior.run_id})
+    return get_object_or_404(Quest.objects.select_related("run"), pk=q, requester=user)
+
+
+def cancel(*, user: User, quest: Quest, request_id: UUID) -> UUID:
+    _require_locks(user)
+    if quest.requester_id != user.pk:
+        raise NotFound()
+    if quest.on_hold:
+        raise ApiError("ON_HOLD", "This request is on hold.", 409)
+    if quest.status == QuestStatus.EXPIRED:
+        raise ApiError("EXPIRED", "This request has expired.", 410)
+    if quest.status not in (QuestStatus.PENDING, QuestStatus.HELD, QuestStatus.ACCEPTED):
+        raise ApiError("INVALID_STATE", "This request cannot be cancelled.", 409)
+
+    run, previous = quest.run, quest.status
+    at = timezone.now()
+    end_assignments([quest], at, "CANCELLED")
+    quest.status = QuestStatus.CANCELLED
+    quest.run = quest.hold_until = None
+    quest.save(update_fields=["status", "run", "hold_until", "updated_at"])
+    record(
+        actor_id=user.pk, action="CANCEL", old_status=previous, new_status=quest.status,
+        quest_id=quest.pk, run_id=run.pk if run else None, request_id=request_id,
+        recipient_id=run.runner_id if run else None, kind="CANCELLED",
+    ).save()
+    if run:
+        finish_if_empty(run, actor_id=user.pk, at=at, request_id=request_id)
     return quest.pk

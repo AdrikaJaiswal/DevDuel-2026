@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from functools import partial
 from threading import Barrier, Event as ThreadEvent
 from unittest.mock import patch
 from uuid import uuid4
@@ -20,7 +21,7 @@ from .test_workflows import ASK, PING, accept_body, accept_url, ask_body, ping_b
 
 
 @override_settings(DEMO_MODE=True)
-class WorkflowRaces(TransactionTestCase):
+class WorkflowRaceCase(TransactionTestCase):
     def setUp(self):
         self.notify = self.enterContext(patch("comms.services.notify"))
         self.gate = Location.objects.create(name="Gate")
@@ -42,7 +43,18 @@ class WorkflowRaces(TransactionTestCase):
             prepaid=True, authorized=True, expires_at=now() + timedelta(minutes=30),
         )
 
-    def race(self, left, right, *, at_run=False):
+    def custody(self, *, collected=True):
+        run = self.offer(self.r)
+        quest = self.pending(self.a, "PKG-SAFE1")
+        quest.status = "COLLECTED" if collected else "ACCEPTED"
+        quest.run = run
+        quest.save()
+        assignment = Assignment.objects.create(
+            quest=quest, run=run, accepted_at=now(), collected_at=now() if collected else None
+        )
+        return f"{ASK}/{quest.pk}", {"assignmentId": str(assignment.pk)}
+
+    def parallel(self, jobs, *, at_run=True):
         self.assertEqual(connection.vendor, "postgresql")
         barrier = Barrier(2, timeout=10)
         pids = set()
@@ -58,14 +70,18 @@ class WorkflowRaces(TransactionTestCase):
                 barrier.wait()
             return execute(sql, params, many, context)
 
-        calls = [
-            (student_client(user), key, body, path, intercept)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(job, intercept) for job in jobs]
+            results = [future.result(timeout=20) for future in futures]
+        self.assertEqual(len(pids), 2)
+        return results
+
+    def race(self, left, right, *, at_run=False):
+        jobs = [
+            partial(worker, student_client(user), key, body, path)
             for user, key, body, path in (left, right)
         ]
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(worker, *args) for args in calls]
-            responses = [future.result(timeout=20) for future in futures]
-        self.assertEqual(len(pids), 2)
+        responses = self.parallel(jobs, at_run=at_run)
         return sorted(responses, key=lambda response: response.status_code)
 
     def assert_conflict(self, pair, success, conflict):
@@ -75,6 +91,8 @@ class WorkflowRaces(TransactionTestCase):
         self.assertEqual(Event.objects.count(), 1)
         return pair[0].json()["data"]
 
+
+class WorkflowRaces(WorkflowRaceCase):
     def test_two_requesters_last_reservation(self):
         run = self.offer(self.r)
         body = ask_body(self.gate, runId=str(run.pk))
@@ -193,17 +211,6 @@ class WorkflowRaces(TransactionTestCase):
         self.assertEqual(Event.objects.get().action, "EXPIRE_RUN")
         self.assertFalse(Assignment.objects.exists())
         self.assertFalse(Replay.objects.exists())
-
-    def custody(self, *, collected=True):
-        run = self.offer(self.r)
-        quest = self.pending(self.a, "PKG-SAFE1")
-        quest.status = "COLLECTED" if collected else "ACCEPTED"
-        quest.run = run
-        quest.save()
-        assignment = Assignment.objects.create(
-            quest=quest, run=run, accepted_at=now(), collected_at=now() if collected else None
-        )
-        return f"{ASK}/{quest.pk}", {"assignmentId": str(assignment.pk)}
 
     def issued(self):
         path, link = self.custody()

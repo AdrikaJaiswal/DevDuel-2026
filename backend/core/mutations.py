@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from math import ceil
+from typing import TypeVar
 from uuid import UUID
 
 from django.contrib.auth import HASH_SESSION_KEY, SESSION_KEY
@@ -37,12 +38,14 @@ from .workflow_serializers import Issuance
 RETENTION = timedelta(hours=24)
 CHAT_PERIOD = timedelta(minutes=1)
 CHAT_LIMIT = 20
-ACTIONS = {"ask", "ping", "add", "collect", "code", "verify"}
+ACTIONS = {"ask", "ping", "add", "collect", "code", "verify", "skip", "lock", "abort", "cancel"}
+_Result = TypeVar("_Result")
 CONFLICTS = {
     "one_live_run": ("RUN_EXISTS", "You already have a live run."),
     "one_live_quest": ("DUPLICATE", "You already have a live request."),
     "one_live_label": ("DUPLICATE", "That parcel label is unavailable."),
     "one_active_assignment": ("TAKEN", "This request has already been accepted."),
+    "one_skip_per_run_quest": ("INVALID_STATE", "Already skipped on this run."),
 }
 
 
@@ -274,7 +277,7 @@ def execute(
         raise NotAuthenticated()
     if not is_student(request.user):
         raise NotAuthenticated()
-    if scope in {"collect", "code", "verify"} and status != 200:
+    if scope in ACTIONS and status != (201 if scope in {"ask", "ping"} else 200):
         raise unavailable()
     if status not in (200, 201) or (scope != "code" and not callable(getattr(view, "mutation_data", None))):
         raise unavailable()
@@ -284,7 +287,8 @@ def execute(
 
     intent = _intent(request, scope, status)
     original = request.user
-    for attempt in range(3):
+
+    def dispatch() -> Response:
         try:
             result = _attempt(view, handler, request, kwargs, intent)
             if isinstance(result, APIException):
@@ -292,13 +296,22 @@ def execute(
             return result
         except IntegrityError as exc:
             raise _conflict(exc) from None
+        finally:
+            request.user = original
+
+    return retry_transaction(dispatch)
+
+
+def retry_transaction(operation: Callable[[], _Result]) -> _Result:
+    """Restart only outside the failed transaction, including on expiry batches."""
+    for attempt in range(3):
+        try:
+            return operation()
         except OperationalError as exc:
             if getattr(exc.__cause__, "sqlstate", None) not in ("40P01", "40001"):
                 raise
         except LinkChanged:
             pass  # Re-discover the entire lock set outside the failed transaction.
-        finally:
-            request.user = original
         if attempt < 2:
             time.sleep(random.uniform(0.005, 0.025) * (attempt + 1))
     raise unavailable()

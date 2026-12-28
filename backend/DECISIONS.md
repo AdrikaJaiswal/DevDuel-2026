@@ -22,7 +22,7 @@
 
 `GET /locations` returns up to 100 newest enabled locations. Counts are global per location, including the caller's run. `openRuns` counts unexpired OPEN runs with capacity remaining. `openSlots` sums those free slots. A valid HELD quest consumes one until a deadline, ACCEPTED and COLLECTED consume one regardless of the quest deadline. The two-query read filters stale holds without writing or granting reservations. Workflow writes recompute under the run lock.
 
-Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence and later lifecycle actions remain pending. No worker or external deployment has been started.
+Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence and dispute handling remain pending. No worker or external deployment has been started.
 
 ## Phase 2A • shared transactions
 
@@ -38,7 +38,7 @@ Assignment chat reads require current, undisputed membership and exact matching 
 
 - `ask` and `ping` each charge five attempts per account per rolling minute using separate keyed LoginWindow rows. Validated domain rejections count. Malformed submissions, replay hits and rolled back server failures consume no attempts. Add uses the shared replay guard without a creation quota.
 - Acquire the full ordered lock set with `include_linked=True`, including holds, accepted quests and active assignments. Check the discovered links again and lock the pickup location for new work. Reconcile against fresh server time. The nested action savepoint lets a 4xx preserve due transitions and attempt counts while discarding partial actions and new replay claims. A replay reader cannot commit writes. A released runner loses detail and acceptance replay access.
-- `core.expiry` handles request-time checks and `manage.py reconcile_expiry`. Equality is expired. Due holds and uncollected assignments release to PENDING or EXPIRED at the request cutoff. Frozen and collected work stays linked. Candidate previews exclude per-run skips. The Skip write is deferred.
+- `core.expiry` handles request-time checks and `manage.py reconcile_expiry`. Equality is expired. Due holds and uncollected assignments release to PENDING or EXPIRED at the request cutoff. Frozen and collected work stays linked. Candidate previews exclude per-run skips.
 - Core writes an Event and calls the [notification hook](TEAMMATE_HANDOFF.md) inside the same transaction when a recipient exists. Only the exact Phase 1 sentinel with no registered Notice model permits a warning and `NOTICE_PENDING` on the event. This records the gap without queuing delivery. Storage errors roll back the mutation. Remove this temporary handling at comms integration.
 
 ## Phase 3A • custody and receipt confirmation
@@ -47,3 +47,10 @@ Assignment chat reads require current, undisputed membership and exact matching 
 - One Handover row per assignment holds an HMAC-SHA256 digest over the assignment and generation UUID bytes followed by six ASCII digits, keyed by `HANDOVER_SECRET`. Each issue uses `secrets` and a new generation. Expiry is five minutes, cooldown 30 seconds. Comparisons use `compare_digest`. Consumption clears the digest. Migration 0004 also clears it immediately on a dispute hold or changed custody links, even for bulk updates. Lifting a hold cannot revive a code.
 - The fifth mismatch returns `429 LIMITED` and blocks checks for ten minutes. Reissue preserves counts and the block. A new check at the deadline is allowed. The attempt count restarts on the next mismatch after the block. Replaying a recorded denial returns the original status and remaining wait, zero once elapsed.
 - `code` replay rechecks ownership and always refuses redisclosure. `verify` uses an intent-specific keyed fingerprint and commits 409 CODE_INVALID, 410 CODE_EXPIRED or 429 outcomes with any counter changes before raising the API error. Only the status, resource ID and applicable retry deadline supplement existing replay metadata. Neither events nor notifications carry secret material.
+
+## Phase 3B • lifecycle and expiry
+
+- Add and Skip share locked candidate validation. A dismissal is unique per run and quest. Only a held skip changes the quest or releases capacity. A retry cannot expose a subsequent assignment to another runner.
+- Lock releases ordinary holds and stops intake. A locked run closes when there is no remaining work, including immediately after locking or after the last cancellation or handover. Abort releases ordinary holds and uncollected work to PENDING or EXPIRED at the quest cutoff. Collected and frozen work stays linked. Aborted and expired runs retain their end state.
+- Cancellation clears the current link and closes an accepted assignment with release reason CANCELLED. Only that assignment grants cancelled runner history. The shared release check rejects missing, mismatched or collected assignments before any capacity is returned.
+- Expiry scans by UUID in bounded pages. Lock the parent runs and their affected children in the existing order, read time again and recompute due transitions. Overlapping workers safely observe prior releases. Read paths and scheduled batches share bounded transaction retries. See [command setup](CURRENT_STATE.md#expiry-scheduling).

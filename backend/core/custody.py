@@ -18,7 +18,7 @@ from .access import LinkChanged, linked_assignments, lock_workflow, owned_quest
 from .api import ApiError, unavailable
 from .expiry import reconcile_locked
 from .models import LIVE_RUNS, Assignment, Handover, Quest, QuestStatus, RunStatus
-from .transitions import record
+from .transitions import finish_if_empty, record
 from .workflows import _require_locks
 
 LIFETIME = timedelta(minutes=5)
@@ -216,13 +216,5 @@ def _complete(user: User, assignment: Assignment, at: datetime, request_id: UUID
     quest.status = QuestStatus.COMPLETED
     quest.save(update_fields=["status", "updated_at"])
     _event(user, assignment, request_id, "VERIFY", previous=QuestStatus.COLLECTED, notify=True)
-    if run.status == RunStatus.LOCKED and not run.quests.filter(
-        status__in=[QuestStatus.HELD, QuestStatus.ACCEPTED, QuestStatus.COLLECTED]
-    ).exists():
-        run.status, run.ended_at = RunStatus.CLOSED, at
-        run.save(update_fields=["status", "ended_at"])
-        record(
-            actor_id=user.pk, request_id=request_id, run_id=run.pk, action="CLOSE",
-            old_status=RunStatus.LOCKED, new_status=RunStatus.CLOSED,
-        ).save()
+    finish_if_empty(run, actor_id=user.pk, at=at, request_id=request_id)
     return quest.pk

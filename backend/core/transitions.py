@@ -1,13 +1,14 @@
 """Core audit records and the transactional handoff to comms."""
 
 import logging
+from datetime import datetime
 from uuid import UUID
 
 from django.apps import apps
 from django.db import transaction
 
 from .api import unavailable
-from .models import Event
+from .models import Event, QuestStatus, Run, RunStatus
 
 logger = logging.getLogger(__name__)
 
@@ -40,3 +41,17 @@ def record(
         actor_id=actor_id, action=action, old_status=old_status, new_status=new_status,
         quest_id=quest_id, run_id=run_id, request_id=request_id, reason=reason,
     )
+
+
+def finish_if_empty(run: Run, *, actor_id: int, at: datetime, request_id: UUID) -> None:
+    """Caller holds the run lock. Frozen work and collected custody still count."""
+    if run.status != RunStatus.LOCKED or run.quests.filter(
+        status__in=[QuestStatus.HELD, QuestStatus.ACCEPTED, QuestStatus.COLLECTED]
+    ).exists():
+        return
+    run.status, run.ended_at = RunStatus.CLOSED, at
+    run.save(update_fields=["status", "ended_at"])
+    record(
+        actor_id=actor_id, request_id=request_id, run_id=run.pk, action="CLOSE",
+        old_status=RunStatus.LOCKED, new_status=RunStatus.CLOSED,
+    ).save()

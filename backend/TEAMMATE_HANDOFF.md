@@ -1,6 +1,6 @@
-# Comms handoff • Phase 3A
+# Comms handoff • Phase 3B
 
-Phase 2B is merged. Phase 3A is local on `feature/pingo-core`. The shared POST guards require `core.0002_mutation_replay`. Apply core migrations through `core.0004_custody_handover` for the complete pickup flow. Check with `.venv/bin/python manage.py showmigrations core`.
+Phase 3B is local on `feature/pingo-core` above Phase 3A. The shared POST guards require `core.0002_mutation_replay`. Apply core migrations through `core.0004_custody_handover` for the complete pickup flow. Check with `.venv/bin/python manage.py showmigrations core`.
 
 ## Ownership and branch point
 
@@ -10,7 +10,7 @@ Phase 2B is merged. Phase 3A is local on `feature/pingo-core`. The shared POST g
 |Comms teammate|`backend/comms/` including its tests and migrations, `backend/qa/` and `backend/docs/demo.md`|
 |Frontend team|UI and development proxy|
 
-Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 3A changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
+Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 3B changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
 
 ## Setup and checks
 
@@ -61,6 +61,8 @@ from core.api import ApiError, ok, mutation
 Use the [pickup example](CURRENT_STATE.md#pickup-example) or `tests/test_workflow_http.py` to obtain a real accepted quest and its `assignmentId`. Pass those exact UUIDs to `chat_assignment`. A hold only grants a candidate preview. A released assignment loses access even if the same request is later accepted again.
 
 Core calls `notify` for HELD to the runner, ACCEPTED to the requester, RELEASED or EXPIRED to the requester, and RUN_ENDED to the runner with `quest_id=None`. Write synchronously in the existing transaction. Never send a body or parcel label in a notice. The current placeholder produces a warning and a core audit marker only. There is no delivery or backfill. When Notice lands, Karthikk removes the placeholder handling and verifies one Notice per effect, none on replay or rollback. Comms can depend on the initial core migration.
+
+A held skip, lock or abort uses RELEASED for the affected requester, or EXPIRED if the request cutoff has passed. A pending skip sends nothing. Cancellation of held or accepted work sends CANCELLED to the linked runner. Loss of the link revokes details and chat even when a cancelled preview remains in history. Show a generic notice if detail returns 404. Replayed actions and overlapping expiry batches must create no duplicate notices.
 
 ### Custody integration
 

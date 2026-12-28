@@ -93,8 +93,12 @@ class CollectInput(StrictInputSerializer):
     authorized = Consent()
 
 
-class IssueInput(StrictInputSerializer):
+class EmptyInput(StrictInputSerializer):
     """Only the empty JSON object is accepted."""
+
+
+class SkipInput(StrictInputSerializer):
+    runId = PublicId()
 
 
 class Issuance(serializers.Serializer):

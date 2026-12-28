@@ -27,6 +27,16 @@ def quest_data(user: User, resource_id: UUID) -> dict:
     return QuestOutput(get_object_or_404(quests(), pk=resource_id, requester=user)).data
 
 
+def skipped_data(user: User, run: Run, resource_id: UUID) -> dict:
+    # A dismissal never grants access to later assignment, custody or history.
+    quest = get_object_or_404(
+        quests().exclude(requester=user), pk=resource_id, location_id=run.location_id,
+        status=QuestStatus.PENDING, on_hold=False, requester__in=eligible_students(),
+        skips__run=run, skips__run__runner=user,
+    )
+    return QuestOutput(quest).data
+
+
 def accepted_data(user: User, run: Run, resource_id: UUID) -> dict:
     # Re-evaluate after expiry, including on replay. A former runner loses access.
     quest = get_object_or_404(
@@ -39,7 +49,9 @@ def mine(user: User, role: str) -> QuerySet[Quest]:
     if role == "requester":
         visible = Q(requester=user)
     elif role == "runner":
-        prior = Assignment.objects.filter(quest_id=OuterRef("pk"), run__runner=user)
+        prior = Assignment.objects.filter(
+            quest_id=OuterRef("pk"), run__runner=user, release_reason="CANCELLED"
+        )
         visible = Q(run__runner=user) | (Q(status=QuestStatus.CANCELLED) & Exists(prior))
     else:
         raise ApiError("INVALID", "Choose a history view.", 400,
