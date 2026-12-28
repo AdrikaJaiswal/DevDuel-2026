@@ -22,11 +22,13 @@ class Browser:
         self.http = build_opener(ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(CookieJar()))
         self.token = None
 
-    def api(self, path, body=None, expected=200):
+    def api(self, path, body=None, expected=200, *, key=None):
         request = Request(BASE + path, headers={"Accept": "application/json"})
         if body is not None:
             request.data = json.dumps(body).encode()
             request.add_header("Content-Type", "application/json")
+            if key is not None:
+                request.add_header("Idempotency-Key", str(key))
             if self.token:
                 request.add_header("X-CSRFToken", self.token)
         try:
@@ -39,7 +41,7 @@ class Browser:
             assert response.headers["Cache-Control"] == "no-store"
             result = json.load(response)
         assert result["serverTime"].endswith("Z")
-        if expected != 200:
+        if expected >= 400:
             return result["error"]["code"]
         data = result["data"]
         if path.startswith("auth/"):

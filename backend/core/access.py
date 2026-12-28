@@ -90,18 +90,37 @@ def lock_workflow(
     run_ids: Iterable[UUID] = (),
     quest_ids: Iterable[UUID] = (),
     assignment_ids: Iterable[UUID] = (),
+    include_linked: bool = False,
 ) -> None:
     """Lock one complete, previously discovered set. This grants no visibility."""
     current = _require_writer(user)
     if current.locked:
         raise unavailable()
     current.locked = True
-    for model, ids in ((Run, run_ids), (Quest, quest_ids), (Assignment, assignment_ids)):
-        wanted = set(ids)
-        if wanted:
-            rows = model.objects.filter(pk__in=wanted).order_by("pk").select_for_update()
-            if set(rows.values_list("pk", flat=True)) != wanted:
-                raise NotFound()
+    _lock_rows(run_ids, quest_ids, assignment_ids, include_linked=include_linked)
+
+
+def _lock_rows(run_ids, quest_ids, assignment_ids=(), *, include_linked=False) -> None:
+    """Also used by system expiry, which has no request actor."""
+    if not transaction.get_connection().in_atomic_block:
+        raise unavailable()
+    runs = set(run_ids)
+    quests = set(quest_ids)
+    assignments = set(assignment_ids)
+    for model, wanted in ((Run, runs), (Quest, quests), (Assignment, assignments)):
+        match = Q(pk__in=wanted)
+        # Discover children only after the parent locks. A competing reservation
+        # may have committed while we were waiting for a run.
+        if include_linked and model is Quest:
+            match |= Q(run_id__in=runs, status__in=[QuestStatus.HELD, QuestStatus.ACCEPTED])
+        if include_linked and model is Assignment:
+            match |= Q(quest_id__in=quests, released_at__isnull=True, completed_at__isnull=True)
+        rows = model.objects.filter(match).order_by("pk").select_for_update()
+        locked = set(rows.values_list("pk", flat=True))
+        if not wanted.issubset(locked):
+            raise NotFound()
+        if model is Quest:
+            quests.update(locked)
 
 
 def owned_run(*, user: User, run_id: UUID | str, for_write: bool = False) -> Run:

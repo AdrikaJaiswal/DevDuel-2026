@@ -15,9 +15,10 @@ from django.contrib.sessions.models import Session
 from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Model
 from django.db.models.functions import Now
+from django.http import Http404
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
-from rest_framework.exceptions import NotAuthenticated, Throttled
+from rest_framework.exceptions import APIException, NotAuthenticated, NotFound, Throttled
 from rest_framework.renderers import JSONRenderer
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -28,10 +29,12 @@ from .api import ApiError, ok, unavailable
 from .authentication import StudentSessionAuthentication, is_student
 from .models import Replay
 from .serializers import StrictInputSerializer
+from .services import limit_attempt
 
 RETENTION = timedelta(hours=24)
 CHAT_PERIOD = timedelta(minutes=1)
 CHAT_LIMIT = 20
+ACTIONS = {"ask", "ping", "add"}
 CONFLICTS = {
     "one_live_run": ("RUN_EXISTS", "You already have a live run."),
     "one_live_quest": ("DUPLICATE", "You already have a live request."),
@@ -142,7 +145,7 @@ def _present(
 @transaction.atomic(durable=True)
 def _attempt(
     view: APIView, handler: Callable, request: Request, kwargs: dict, intent: _Intent
-) -> Response:
+) -> Response | APIException:
     # get_or_create uses a savepoint for the unique insert race. Its fallback
     # SELECT retains FOR UPDATE on a concurrent winner.
     record, created = Replay.objects.select_for_update().get_or_create(
@@ -168,37 +171,74 @@ def _attempt(
     form = view.serializer_class(data=request.data, context={"request": request})
     form.is_valid(raise_exception=True)
     data = form.validated_data
+    if not replaying and intent.scope in ("ask", "ping"):
+        limit_attempt(f"workflow.{intent.scope}", str(actor.pk))
+
     with _writing_as(actor):
-        access = _authorize(
-            view, intent.scope, actor, data, kwargs, record.resource_id if replaying else None
-        )
-        if replaying:
-            result = _present(view, actor, access, record.resource_id, record.status)
-            # Accidental writes or on_commit hooks in a reader cannot escape.
-            transaction.set_rollback(True)
-            return result
-        if intent.scope == "chat":
-            _limit_chat(actor)
-        resource_id = handler(view, request, data=data, access=access, **kwargs)
-        if not isinstance(resource_id, UUID):
-            raise unavailable()
-        if intent.scope == "notice.read" and resource_id != access.pk:
-            raise unavailable()
-        result = _present(view, actor, access, resource_id, intent.status)
-        record.scope = intent.scope
-        record.fingerprint = intent.digest
-        record.status = intent.status
-        record.resource_id = resource_id
-        record.created_at = timezone.now()
-        record.expires_at = record.created_at + RETENTION
-        record.save()
+        prior = record.resource_id if replaying else None
+        if intent.scope not in ACTIONS:
+            access = _authorize(view, intent.scope, actor, data, kwargs, prior)
+            return _apply(view, handler, request, kwargs, intent, data, access, record, replaying)
+        try:
+            # Only authorization and expiry housekeeping precede the write savepoint.
+            with transaction.atomic():
+                access = _authorize(view, intent.scope, actor, data, kwargs, prior)
+            with transaction.atomic():
+                return _apply(view, handler, request, kwargs, intent, data, access, record, replaying)
+        except (Http404, APIException, IntegrityError) as exc:
+            if isinstance(exc, Http404):
+                exc = NotFound()
+            if isinstance(exc, IntegrityError):
+                exc = _conflict(exc)
+            if not 400 <= exc.status_code < 500:
+                raise
+            # Preserve the charged attempt and due transitions on domain rejections.
+            # Failed intents do not consume keys or commit any partial action.
+            if created:
+                record.delete()
+            return exc
+
+
+def _conflict(exc: IntegrityError) -> ApiError:
+    diagnostic = getattr(exc.__cause__, "diag", None)
+    conflict = CONFLICTS.get(getattr(diagnostic, "constraint_name", None))
+    if not conflict:
+        raise exc
+    return ApiError(*conflict, status=409)
+
+
+def _apply(
+    view: APIView, handler: Callable, request: Request, kwargs: dict, intent: _Intent,
+    data: dict, access: Model, record: Replay, replaying: bool,
+) -> Response:
+    actor = request.user
+    if replaying:
+        result = _present(view, actor, access, record.resource_id, record.status)
+        # Accidental writes or on_commit hooks in a reader cannot escape.
+        transaction.set_rollback(True)
         return result
+    if intent.scope == "chat":
+        _limit_chat(actor)
+    resource_id = handler(view, request, data=data, access=access, **kwargs)
+    if not isinstance(resource_id, UUID):
+        raise unavailable()
+    if intent.scope == "notice.read" and resource_id != access.pk:
+        raise unavailable()
+    result = _present(view, actor, access, resource_id, intent.status)
+    record.scope = intent.scope
+    record.fingerprint = intent.digest
+    record.status = intent.status
+    record.resource_id = resource_id
+    record.created_at = timezone.now()
+    record.expires_at = record.created_at + RETENTION
+    record.save()
+    return result
 
 
 def execute(
     view: APIView, handler: Callable, request: Request, kwargs: dict, scope: str, status: int
 ) -> Response:
-    if request.method != "POST" or scope not in {"chat", "notice.read", "workflow"}:
+    if request.method != "POST" or scope not in {"chat", "notice.read", "workflow", *ACTIONS}:
         raise unavailable()
     if (scope == "chat" and status != 201) or (scope == "notice.read" and status != 200):
         raise unavailable()
@@ -216,14 +256,12 @@ def execute(
     original = request.user
     for attempt in range(3):
         try:
-            return _attempt(view, handler, request, kwargs, intent)
+            result = _attempt(view, handler, request, kwargs, intent)
+            if isinstance(result, APIException):
+                raise result
+            return result
         except IntegrityError as exc:
-            # Translate only known unique conflicts, after leaving the broken transaction.
-            diagnostic = getattr(exc.__cause__, "diag", None)
-            conflict = CONFLICTS.get(getattr(diagnostic, "constraint_name", None))
-            if not conflict:
-                raise
-            raise ApiError(*conflict, status=409) from None
+            raise _conflict(exc) from None
         except OperationalError as exc:
             if getattr(exc.__cause__, "sqlstate", None) not in ("40P01", "40001"):
                 raise
