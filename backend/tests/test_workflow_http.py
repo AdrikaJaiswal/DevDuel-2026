@@ -12,8 +12,7 @@ from . import smoke_http
 from .test_workflows import ask_body, ping_body
 
 
-@override_settings(DEMO_MODE=True)
-class WorkflowHTTP(LiveServerTestCase):
+class StudentHTTPCase(LiveServerTestCase):
     host = "127.0.0.1"
 
     def login(self, name):
@@ -27,6 +26,9 @@ class WorkflowHTTP(LiveServerTestCase):
         self.assertEqual(browser.api("auth/session")["user"], session["user"])
         return browser
 
+
+@override_settings(DEMO_MODE=True)
+class WorkflowHTTP(StudentHTTPCase):
     def test_open_and_reserved_pickups(self):
         self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
         gate = Location.objects.create(name="Test Gate")

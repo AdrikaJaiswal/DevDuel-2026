@@ -1,6 +1,6 @@
-# Pingo handoff • 28 December 2026
+# Pingo handoff • 29 December 2026
 
-**Phase 3B verified locally.** Integration owner Karthikk. Branch `feature/pingo-core`, base `c06f3ca` (Phase 3A). Local work is unstaged. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 3C verified locally.** Integration owner Karthikk. Branch `feature/pingo-core`, base `7e99e55` (Phase 3B). Local work is unstaged. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -26,8 +26,9 @@
 |`POST /api/v1/quests/{q}/collect`|Assigned runner, 200 COLLECTED with the same assignmentId|
 |`POST /api/v1/quests/{q}/code`|Requester only, 200 with code and expiresAt exactly once per issuance|
 |`POST /api/v1/quests/{q}/verify`|Assigned runner, 200 COMPLETED with chat closed|
+|`POST /api/v1/quests/{q}/report`|Participant only, 201 with a report UUID and OPEN status|
 
-[Swagger](http://127.0.0.1:8000/api/docs/) and [schema](http://127.0.0.1:8000/api/schema/) are debug-only. [Admin](http://127.0.0.1:8000/admin/) is staff-only and read-only for domain records. Both frozen contracts also describe later phases.
+[Swagger](http://127.0.0.1:8000/api/docs/) and [schema](http://127.0.0.1:8000/api/schema/) are debug-only. [Admin](http://127.0.0.1:8000/admin/) is staff-only. Domain forms are read-only. Explicit single-record actions are described below.
 
 ## Phase 2A • internal interfaces
 
@@ -56,7 +57,7 @@ For subsequent starts from the repository root, run `backend/.venv/bin/python ba
 - `init_local.py` creates `.env` from [the example](.env.example) with fresh secrets and refuses to replace an existing file. Process environment takes priority. The local URL `postgresql:////tmp/pingo` uses the `/tmp` Unix socket, default port 5432 and the current OS user. Adjust `DATABASE_URL` privately before migrating on another machine. No SQLite fallback.
 - Four synthetic student usernames are `requester_1`, `requester_2`, `runner_1` and `runner_2`. Read the matching `DEMO_<UPPERCASE_USERNAME>_PASSWORD` in the private file using a local editor. Either role is available to each student. Never print or share the file. Seeding preserves existing passwords and disabled locations. Main Gate, North Parcel Desk and Hostel Pickup Point are seeded. No runs or quests are seeded.
 - No staff account was seeded. An authorized operator can run `.venv/bin/python manage.py createsuperuser` from `backend/` in a private interactive terminal. Choose a separate identity and unique password. Use a separate browser profile.
-- Native PostgreSQL 18.6 has 22 migrations applied through `core.0004_custody_handover`. This adds Handover, failure replay metadata and PostgreSQL invalidation triggers. Comms has no migrations yet. Phase 3B uses the same schema.
+- Native PostgreSQL 18.6 has 23 migrations applied through `core.0005_reports_and_staff_resolution`. This adds reports, staff permissions, recorded returns and account audit links. Comms has no migrations yet.
 
 ### Expiry scheduling
 
@@ -88,7 +89,25 @@ Use the accepted assignment UUID in `{"assignmentId":"<assignment>","authorized"
 
 A lost issuance response requires a fresh intent after the 30-second cooldown. A retry with the original key returns `CODE_ALREADY_ISSUED`. Use the same key for a transport retry of verification, a new key for a corrected entry. Respect `Retry-After`. See [DECISIONS.md](DECISIONS.md) for timers and replay behavior.
 
+### Report and resolve a pickup
+
+Either current participant can POST `{"reason":"UNRESPONSIVE"}` to `/api/v1/quests/{q}/report` for ACCEPTED, COLLECTED or COMPLETED work. The other options are UNSAFE and WRONG_PARCEL. Use the usual CSRF and idempotency headers. The response data contains only `id` and `status` (OPEN). Refetch details on a hold. Disable actions when `onHold` is true and stop chat when `canChat` is false.
+
+Use a separate staff session. Credentials and role grants are private operator setup. No persistent staff account was created.
+
+|Admin task|Permissions and procedure|
+|---|---|
+|[Open reports](http://127.0.0.1:8000/admin/core/report/?state=open)|Active staff with `core.view_report` and `core.resolve_report` select one report, choose **Resolve one open report**, give the reason and confirm.|
+|[Overdue custody](http://127.0.0.1:8000/admin/core/assignment/?overdue=yes)|`core.view_assignment` lists unresolved collections at least 30 minutes old, including disputed work.|
+|[Student access](http://127.0.0.1:8000/admin/core/profile/)|`core.view_profile` and `core.deactivate_student` allow **Deactivate one student account** with a reason. Existing assignments stay intact.|
+
+Dismissal rechecks deadlines. Cancellation needs explicit verification of non-collection. A manual return or delivery requires a non-sensitive evidence reference. Completed history can only be dismissed. See [resolution rules](DECISIONS.md#phase-3c--reports-and-staff-actions). Never include credentials, codes, private messages or personal details in staff notes.
+
 ## Checks executed locally
+
+**Phase 3C** passed **220/220** PostgreSQL tests. The 38 new tests include 11 independent-connection races and a loopback HTTP flow with three student sessions and a disposable staff login. Focus with `manage.py test tests.test_reports tests.test_report_races tests.test_report_http`. Verified holds, quota, replay, invalidation, competing decisions, overdue filters, rollback, account deactivation and staff return without delivery. No permanent staff credentials were created.
+
+`manage.py check --database default`, `makemigrations --check --dry-run`, `migrate --check`, strict `spectacular --validate --fail-on-warn`, `python3 check_contract.py` and `python3.11 check_contract.py` passed. Schema comparison matched all 21 core operations on 20 paths. Four communications operations remain. Migration 0005 preserved existing development counts. Django removed the test database. Notification calls were verified with mocks. Live requests reached the placeholder. No integrated delivery, remote CI or deployment was verified.
 
 **Phase 3B** passed **182/182** PostgreSQL tests. The 34 new tests cover lifecycle actions, bounded expiry, rollback, nine independent-connection races and a three-user HTTP flow through handover after abort. Focus with `manage.py test tests.test_lifecycle tests.test_lifecycle_races tests.test_workflow_http`. Notification interface calls were tested separately from the live comms placeholder.
 
@@ -119,4 +138,4 @@ From `backend/` with `.venv/bin/python` as the interpreter
 
 ## Next owner and limits
 
-[TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md) describes the notification and chat boundaries. Next integrate the teammate's Notice storage and verify delivery, replay and rollback with real Notice rows. Chat and notification routes remain pending even when `canChat` indicates eligibility. Phase 3C can build on preserved custody, dispute holds and code invalidation. Dispute management and staff resolution remain pending. See [DECISIONS.md](DECISIONS.md) for transaction guarantees and [DEPLOYMENT.md](DEPLOYMENT.md) for optional hosting.
+[TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md) describes the notification and chat boundaries. Next integrate the teammate's Notice storage and verify delivery, replay and rollback with real Notice rows. Chat and notification routes remain pending even when `canChat` indicates eligibility. Phase 4 can integrate the four pending messages and notifications operations, check actual delivery and rollback, and rehearse the end-to-end client flow. Staff provisioning, expiry scheduling and release verification remain operator work. See [DECISIONS.md](DECISIONS.md) for transaction guarantees and [DEPLOYMENT.md](DEPLOYMENT.md) for optional hosting.

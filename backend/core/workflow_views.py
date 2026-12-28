@@ -4,11 +4,11 @@ from django.views.decorators.debug import sensitive_variables
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework.views import APIView
 
-from . import custody, schema, workflow_reads as reads, workflows
+from . import custody, reports, schema, workflow_reads as reads, workflows
 from .api import ApiError, mutation, ok
 from .workflow_serializers import (
     AddInput, AskInput, CollectInput, EmptyInput, Issuance, PingInput, PublicId, QuestDetail,
-    QuestOutput, RunOutput, SkipInput, VerifyInput,
+    QuestOutput, ReportInput, ReportReceipt, RunOutput, SkipInput, VerifyInput,
 )
 
 KEY = OpenApiParameter(
@@ -310,3 +310,27 @@ class CancelView(APIView):
 
     def mutation_data(self, *, user, access, resource_id):
         return reads.quest_data(user, resource_id)
+
+
+class ReportView(APIView):
+    serializer_class = ReportInput
+    authorize_mutation = staticmethod(reports.prepare_report)
+
+    @extend_schema(
+        summary="Report an accepted, collected or completed pickup",
+        description="Participants only. One open report per pickup and three reports per account per hour.",
+        parameters=[*WRITE, schema.RETRY], request=ReportInput,
+        examples=[OpenApiExample("Report a pickup", request_only=True, value={"reason": "UNRESPONSIVE"})],
+        responses=responses(schema.envelope("ReportResponse", "data", ReportReceipt()), status=201,
+                            errors={403: "CSRF", 409: "DUPLICATE, ON_HOLD, INVALID_STATE, KEY_REUSED",
+                                    410: "EXPIRED", 429: "LIMITED"}),
+    )
+    @mutation("report", status=201)
+    def post(self, request, q: UUID, *, data, access):
+        return reports.open_report(
+            user=request.user, assignment=access, reason=data["reason"],
+            request_id=UUID(request.headers["Idempotency-Key"]),
+        )
+
+    def mutation_data(self, *, user, access, resource_id):
+        return reports.receipt(user=user, assignment=access, resource_id=resource_id)

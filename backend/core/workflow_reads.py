@@ -50,7 +50,8 @@ def mine(user: User, role: str) -> QuerySet[Quest]:
         visible = Q(requester=user)
     elif role == "runner":
         prior = Assignment.objects.filter(
-            quest_id=OuterRef("pk"), run__runner=user, release_reason="CANCELLED"
+            Q(release_reason="CANCELLED") | Q(returned_at__isnull=False),
+            quest_id=OuterRef("pk"), run__runner=user,
         )
         visible = Q(run__runner=user) | (Q(status=QuestStatus.CANCELLED) & Exists(prior))
     else:

@@ -36,9 +36,8 @@ from .services import limit_attempt
 from .workflow_serializers import Issuance
 
 RETENTION = timedelta(hours=24)
-CHAT_PERIOD = timedelta(minutes=1)
-CHAT_LIMIT = 20
-ACTIONS = {"ask", "ping", "add", "collect", "code", "verify", "skip", "lock", "abort", "cancel"}
+SEND_LIMITS = {"chat": (20, timedelta(minutes=1)), "report": (3, timedelta(hours=1))}
+ACTIONS = {"ask", "ping", "add", "collect", "code", "verify", "skip", "lock", "abort", "cancel", "report"}
 _Result = TypeVar("_Result")
 CONFLICTS = {
     "one_live_run": ("RUN_EXISTS", "You already have a live run."),
@@ -46,6 +45,7 @@ CONFLICTS = {
     "one_live_label": ("DUPLICATE", "That parcel label is unavailable."),
     "one_active_assignment": ("TAKEN", "This request has already been accepted."),
     "one_skip_per_run_quest": ("INVALID_STATE", "Already skipped on this run."),
+    "one_open_report": ("DUPLICATE", "This request already has an open report."),
 }
 
 
@@ -107,16 +107,17 @@ def _locked_actor(request: Request) -> User:
     return actor
 
 
-def _limit_chat(actor: User) -> None:
+def _limit_committed(actor: User, scope: str) -> None:
     # The actor lock protects this count across paths and across browser sessions.
     # Only committed sends count. Retries, denials and rollbacks add no sends.
+    limit, period = SEND_LIMITS[scope]
     now = timezone.now()
     recent = Replay.objects.filter(
-        actor=actor, scope="chat", status__isnull=False, created_at__gt=now - CHAT_PERIOD
+        actor=actor, scope=scope, status=201, created_at__gt=now - period
     ).order_by("-created_at").values_list("created_at", flat=True)
-    cutoff = next(iter(recent[CHAT_LIMIT - 1:CHAT_LIMIT]), None)
+    cutoff = next(iter(recent[limit - 1:limit]), None)
     if cutoff is not None:
-        raise Throttled(wait=ceil((cutoff + CHAT_PERIOD - now).total_seconds()))
+        raise Throttled(wait=ceil((cutoff + period - now).total_seconds()))
 
 
 @sensitive_variables("data")
@@ -235,8 +236,8 @@ def _apply(
         # Accidental writes or on_commit hooks in a reader cannot escape.
         transaction.set_rollback(True)
         return result
-    if intent.scope == "chat":
-        _limit_chat(actor)
+    if intent.scope in SEND_LIMITS:
+        _limit_committed(actor, intent.scope)
     outcome = handler(view, request, data=data, access=access, **kwargs)
     record.status, record.retry_until = intent.status, None
     if intent.scope == "code":
@@ -277,7 +278,7 @@ def execute(
         raise NotAuthenticated()
     if not is_student(request.user):
         raise NotAuthenticated()
-    if scope in ACTIONS and status != (201 if scope in {"ask", "ping"} else 200):
+    if scope in ACTIONS and status != (201 if scope in {"ask", "ping", "report"} else 200):
         raise unavailable()
     if status not in (200, 201) or (scope != "code" and not callable(getattr(view, "mutation_data", None))):
         raise unavailable()

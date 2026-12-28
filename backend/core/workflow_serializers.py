@@ -3,7 +3,7 @@
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from .models import ParcelSize, QuestStatus, RunStatus
+from .models import ParcelSize, QuestStatus, ReportReason, RunStatus
 from .serializers import PublicUserSerializer, StrictInputSerializer
 
 
@@ -99,6 +99,17 @@ class EmptyInput(StrictInputSerializer):
 
 class SkipInput(StrictInputSerializer):
     runId = PublicId()
+
+
+class ReportInput(StrictInputSerializer):
+    reason = serializers.ChoiceField(
+        choices=ReportReason.choices, error_messages={"invalid_choice": "Choose a supported report reason."}
+    )
+
+
+class ReportReceipt(serializers.Serializer):
+    id = serializers.UUIDField()
+    status = serializers.ChoiceField(choices=["OPEN"])
 
 
 class Issuance(serializers.Serializer):

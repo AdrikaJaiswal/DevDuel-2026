@@ -114,7 +114,7 @@ def _lock_rows(run_ids, quest_ids, assignment_ids=(), *, include_linked=False) -
         if include_linked and model is Quest:
             match |= Q(run_id__in=runs, status__in=[QuestStatus.HELD, QuestStatus.ACCEPTED])
         if include_linked and model is Assignment:
-            match |= Q(quest_id__in=quests, released_at__isnull=True, completed_at__isnull=True)
+            match |= Q(quest_id__in=quests, released_at=None, completed_at=None, returned_at=None)
         rows = model.objects.filter(match).order_by("pk").select_for_update()
         locked = set(rows.values_list("pk", flat=True))
         if not wanted.issubset(locked):
@@ -161,7 +161,7 @@ def linked_assignments() -> QuerySet[Assignment]:
         Q(quest__status=QuestStatus.ACCEPTED, collected_at=None, completed_at=None)
         | Q(quest__status=QuestStatus.COLLECTED, collected_at__isnull=False, completed_at=None)
         | Q(quest__status=QuestStatus.COMPLETED, completed_at__isnull=False),
-        quest__run_id=F("run_id"), quest__location_id=F("run__location_id"), released_at=None,
+        quest__run_id=F("run_id"), quest__location_id=F("run__location_id"), released_at=None, returned_at=None,
     ).exclude(quest__requester_id=F("run__runner_id"))
 
 
@@ -189,6 +189,7 @@ def chat_assignment(
             quest__run_id=F("run_id"),
             quest__location_id=F("run__location_id"),
             quest__on_hold=False,
+            returned_at=None,
             released_at__isnull=True,
             completed_at__isnull=True,
         )

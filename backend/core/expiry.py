@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from django.db import transaction
-from django.db.models import Q, QuerySet
+from django.db.models import F, Q, QuerySet
 from django.utils import timezone
 
 from .access import _lock_rows
@@ -45,10 +45,18 @@ def reconcile_locked(run_ids: Collection[UUID], quest_ids: Collection[UUID], at:
     # Ignore any discovery that moved outside this lock set. A writer will retry
     # from discovery if it needs that new linkage.
     subjects = Q(pk__in=quest_ids, run__isnull=True) | Q(run_id__in=run_ids)
-    due = list(Quest.objects.filter(subjects, _due(at), on_hold=False))
+    due = Quest.objects.filter(subjects, _due(at), on_hold=False).annotate(parent_status=F("run__status"))
+    # A dismissed hold can outlive an abort. Preserve why the assignment actually ended.
+    aborted, elapsed = [], []
+    for quest in due:
+        (aborted if quest.parent_status == RunStatus.ABORTED else elapsed).append(quest)
     if events:
         Event.objects.bulk_create(events)
-    return len(events) + release_locked(due, at, request_id=request_id, reason="RUN_EXPIRED")
+    return (
+        len(events)
+        + release_locked(aborted, at, request_id=request_id, reason="RUN_ABORTED")
+        + release_locked(elapsed, at, request_id=request_id, reason="RUN_EXPIRED")
+    )
 
 
 def end_assignments(quests: list[Quest], at: datetime, reason: str) -> None:
@@ -57,7 +65,7 @@ def end_assignments(quests: list[Quest], at: datetime, reason: str) -> None:
         raise unavailable()
     expected = {q.pk: (q.run_id, None) for q in quests if q.status == QuestStatus.ACCEPTED}
     active = Assignment.objects.filter(
-        quest_id__in=[q.pk for q in quests], released_at=None, completed_at=None
+        quest_id__in=[q.pk for q in quests], released_at=None, completed_at=None, returned_at=None
     )
     actual = {pk: (run, collected) for pk, run, collected in active.values_list(
         "quest_id", "run_id", "collected_at"

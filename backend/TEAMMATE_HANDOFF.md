@@ -1,6 +1,6 @@
-# Comms handoff • Phase 3B
+# Comms handoff • Phase 3C
 
-Phase 3B is local on `feature/pingo-core` above Phase 3A. The shared POST guards require `core.0002_mutation_replay`. Apply core migrations through `core.0004_custody_handover` for the complete pickup flow. Check with `.venv/bin/python manage.py showmigrations core`.
+Phase 3C is local on `feature/pingo-core` above Phase 3B. The shared POST guards require `core.0002_mutation_replay`. Apply core migrations through `core.0005_reports_and_staff_resolution` for the complete pickup flow. Check with `.venv/bin/python manage.py showmigrations core`.
 
 ## Ownership and branch point
 
@@ -10,7 +10,7 @@ Phase 3B is local on `feature/pingo-core` above Phase 3A. The shared POST guards
 |Comms teammate|`backend/comms/` including its tests and migrations, `backend/qa/` and `backend/docs/demo.md`|
 |Frontend team|UI and development proxy|
 
-Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 3B changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
+Work on `feature/pingo-comms` from the team's agreed baseline. Coordinate with Karthikk for the reviewed 3C changes when shared. One writer per file. Open a focused PR to the agreed integration branch with migration, test results, pending dependencies and demo notes. Leave settings, parent URLs, contracts and core migrations to Karthikk.
 
 ## Setup and checks
 
@@ -67,6 +67,12 @@ A held skip, lock or abort uses RELEASED for the affected requester, or EXPIRED 
 ### Custody integration
 
 Collect calls `notify` with COLLECTED for the requester. Successful verification calls it with COMPLETED once for each participant. Code issuance and failed checks send nothing. Chat stays assignment-scoped through collection, even after run expiry, and closes on completion or dispute. Never put handover values in messages, notifications, analytics or logs. Test both completion inserts and rollback of the first if the second fails. The core HTTP example is `tests/test_workflow_http.py`.
+
+### Reports and staff decisions
+
+Opening a report calls `notify` with REPORTED for the other participant. The staff queue is the filtered Django Admin list. A successful staff decision sends RESOLVED to both participants. Carry only the quest UUID and notice kind. Keep reasons, reporter identity, evidence and staff details private. Refetch visible details after each notice. Dismissal can also trigger a release or expiry.
+
+Test both chat reads and sends against `chat_assignment` during a hold and after return. Verify one notice per recipient on commit, none on replay or rollback, including failure on the second resolution insert. The current placeholder cannot verify delivery. Phase 4 still needs the two message and two notification operations in the frozen contract.
 
 ### Integrating a POST
 

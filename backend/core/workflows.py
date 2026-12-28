@@ -122,7 +122,7 @@ def prepare_ping(*, user: User, data: dict, resource_id: UUID | None) -> Run | L
 def ping(*, user: User, data: dict, location: Location, request_id: UUID) -> UUID:
     _require_locks(user)
     _enabled(location)
-    unresolved = Assignment.objects.filter(run__runner=user, completed_at=None, released_at=None)
+    unresolved = Assignment.objects.filter(run__runner=user, completed_at=None, released_at=None, returned_at=None)
     if Run.objects.filter(runner=user, status__in=LIVE_RUNS).exists() or unresolved.exists():
         raise ApiError("RUN_EXISTS", "Finish your current run or outstanding pickup first.", 409)
     at = timezone.now()

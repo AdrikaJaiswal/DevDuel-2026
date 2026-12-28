@@ -22,6 +22,9 @@ class Profile(PublicRecord):
     alias = models.CharField(max_length=40)
     is_demo = models.BooleanField(default=False, editable=False)
 
+    class Meta:
+        permissions = [("deactivate_student", "Can deactivate a demo student")]
+
     def __str__(self):
         return self.alias
 
@@ -152,6 +155,7 @@ class Assignment(models.Model):
     accepted_at = models.DateTimeField(default=timezone.now)
     collected_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    returned_at = models.DateTimeField(null=True, blank=True)
     released_at = models.DateTimeField(null=True, blank=True)
     release_reason = models.CharField(max_length=40, blank=True)
 
@@ -159,8 +163,17 @@ class Assignment(models.Model):
         indexes = [models.Index(fields=["run", "released_at"], name="assignment_run_release")]
         constraints = [
             models.UniqueConstraint(
-                fields=["quest"], condition=Q(released_at__isnull=True, completed_at__isnull=True),
+                fields=["quest"], condition=Q(
+                    released_at__isnull=True, completed_at__isnull=True, returned_at__isnull=True
+                ),
                 name="one_active_assignment",
+            ),
+            models.CheckConstraint(
+                condition=Q(returned_at__isnull=True) | Q(
+                    collected_at__isnull=False, returned_at__gte=F("collected_at"),
+                    released_at__isnull=True, completed_at__isnull=True,
+                ),
+                name="return_after_collection_only",
             ),
             models.CheckConstraint(
                 condition=Q(collected_at__isnull=True) | Q(collected_at__gte=F("accepted_at")),
@@ -279,21 +292,84 @@ class Skip(PublicRecord):
         ]
 
 
+class ReportReason(models.TextChoices):
+    UNRESPONSIVE = "UNRESPONSIVE"
+    UNSAFE = "UNSAFE"
+    WRONG_PARCEL = "WRONG_PARCEL"
+
+
+class Resolution(models.TextChoices):
+    DISMISS = "DISMISS", "Dismiss and recheck deadlines"
+    CANCEL = "CANCEL", "Cancel verified uncollected work"
+    RETURN = "RETURN", "Close after documented return"
+    DELIVER = "DELIVER", "Close after documented delivery"
+
+
+class Report(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    quest = models.ForeignKey(Quest, on_delete=models.PROTECT, related_name="reports")
+    assignment = models.ForeignKey(Assignment, on_delete=models.PROTECT, related_name="reports")
+    reporter = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="reports")
+    reason = models.CharField(max_length=12, choices=ReportReason)
+    opened_at = models.DateTimeField(default=timezone.now)
+    opened_status = models.CharField(max_length=9, choices=QuestStatus)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT,
+                                    related_name="resolved_reports")
+    resolved_at = models.DateTimeField(null=True)
+    resolution = models.CharField(max_length=7, choices=Resolution, blank=True)
+    resolution_reason = models.CharField(max_length=240, blank=True)
+    evidence = models.CharField(max_length=160, blank=True)
+    verified_uncollected = models.BooleanField(default=False)
+
+    class Meta:
+        permissions = [("resolve_report", "Can resolve one reported pickup")]
+        indexes = [models.Index(fields=["resolved_at", "opened_at"], name="report_queue")]
+        constraints = [
+            models.UniqueConstraint(fields=["quest"], condition=Q(resolved_at=None),
+                                    name="one_open_report"),
+            models.CheckConstraint(condition=Q(reason__in=ReportReason.values), name="report_reason"),
+            models.CheckConstraint(
+                condition=Q(opened_status__in=[QuestStatus.ACCEPTED, QuestStatus.COLLECTED, QuestStatus.COMPLETED]),
+                name="report_eligible_state",
+            ),
+            models.CheckConstraint(
+                condition=Q(resolved_at=None, resolved_by=None, resolution="", resolution_reason="",
+                            evidence="", verified_uncollected=False)
+                | (
+                    Q(resolved_at__isnull=False, resolved_by__isnull=False, resolved_at__gte=F("opened_at"),
+                      resolution_reason__regex=r"\S")
+                    & (
+                        Q(resolution=Resolution.DISMISS, evidence="", verified_uncollected=False)
+                        | Q(resolution=Resolution.CANCEL, opened_status=QuestStatus.ACCEPTED,
+                            evidence="", verified_uncollected=True)
+                        | Q(resolution__in=[Resolution.RETURN, Resolution.DELIVER],
+                            opened_status=QuestStatus.COLLECTED, evidence__regex=r"\S",
+                            verified_uncollected=False)
+                    )
+                ),
+                name="report_resolution_complete",
+            ),
+        ]
+
+
 class Event(PublicRecord):
     """Append-only core transition history. System expiry has no actor."""
 
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
     run = models.ForeignKey(Run, null=True, on_delete=models.PROTECT)
     quest = models.ForeignKey(Quest, null=True, on_delete=models.PROTECT)
+    profile = models.ForeignKey(Profile, null=True, on_delete=models.PROTECT)
     action = models.CharField(max_length=24)
     old_status = models.CharField(max_length=9, blank=True)
     new_status = models.CharField(max_length=9)
-    reason = models.CharField(max_length=32, blank=True)
+    reason = models.CharField(max_length=240, blank=True)
     request_id = models.UUIDField(default=uuid.uuid4)
 
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=Q(run__isnull=False) | Q(quest__isnull=False), name="event_has_subject"
+                condition=Q(run__isnull=False) | Q(quest__isnull=False)
+                | Q(profile__isnull=False, actor__isnull=False, action="DEACTIVATE", reason__regex=r"\S"),
+                name="event_has_subject",
             )
         ]

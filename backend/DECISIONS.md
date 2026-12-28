@@ -22,7 +22,7 @@
 
 `GET /locations` returns up to 100 newest enabled locations. Counts are global per location, including the caller's run. `openRuns` counts unexpired OPEN runs with capacity remaining. `openSlots` sums those free slots. A valid HELD quest consumes one until a deadline, ACCEPTED and COLLECTED consume one regardless of the quest deadline. The two-query read filters stale holds without writing or granting reservations. Workflow writes recompute under the run lock.
 
-Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence and dispute handling remain pending. No worker or external deployment has been started.
+Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence remains pending. No worker or external deployment has been started.
 
 ## Phase 2A • shared transactions
 
@@ -39,7 +39,7 @@ Assignment chat reads require current, undisputed membership and exact matching 
 - `ask` and `ping` each charge five attempts per account per rolling minute using separate keyed LoginWindow rows. Validated domain rejections count. Malformed submissions, replay hits and rolled back server failures consume no attempts. Add uses the shared replay guard without a creation quota.
 - Acquire the full ordered lock set with `include_linked=True`, including holds, accepted quests and active assignments. Check the discovered links again and lock the pickup location for new work. Reconcile against fresh server time. The nested action savepoint lets a 4xx preserve due transitions and attempt counts while discarding partial actions and new replay claims. A replay reader cannot commit writes. A released runner loses detail and acceptance replay access.
 - `core.expiry` handles request-time checks and `manage.py reconcile_expiry`. Equality is expired. Due holds and uncollected assignments release to PENDING or EXPIRED at the request cutoff. Frozen and collected work stays linked. Candidate previews exclude per-run skips.
-- Core writes an Event and calls the [notification hook](TEAMMATE_HANDOFF.md) inside the same transaction when a recipient exists. Only the exact Phase 1 sentinel with no registered Notice model permits a warning and `NOTICE_PENDING` on the event. This records the gap without queuing delivery. Storage errors roll back the mutation. Remove this temporary handling at comms integration.
+- Core writes an Event and calls the [notification hook](TEAMMATE_HANDOFF.md) inside the same transaction when a recipient exists. Only the exact Phase 1 sentinel with no registered Notice model permits a warning and `NOTICE_PENDING` on the event when no explicit audit reason exists. This records the gap without queuing delivery. Storage errors roll back the mutation. Remove this temporary handling at comms integration.
 
 ## Phase 3A • custody and receipt confirmation
 
@@ -54,3 +54,10 @@ Assignment chat reads require current, undisputed membership and exact matching 
 - Lock releases ordinary holds and stops intake. A locked run closes when there is no remaining work, including immediately after locking or after the last cancellation or handover. Abort releases ordinary holds and uncollected work to PENDING or EXPIRED at the quest cutoff. Collected and frozen work stays linked. Aborted and expired runs retain their end state.
 - Cancellation clears the current link and closes an accepted assignment with release reason CANCELLED. Only that assignment grants cancelled runner history. The shared release check rejects missing, mismatched or collected assignments before any capacity is returned.
 - Expiry scans by UUID in bounded pages. Lock the parent runs and their affected children in the existing order, read time again and recompute due transitions. Overlapping workers safely observe prior releases. Read paths and scheduled batches share bounded transaction retries. See [command setup](CURRENT_STATE.md#expiry-scheduling).
+
+## Phase 3C • reports and staff actions
+
+- A report is bound to the exact assignment and its opening state. A PostgreSQL partial unique constraint permits one unresolved report per quest. The locked actor and indexed successful replay records enforce three reports per rolling hour, including resolved cases. Repeated intents return the same open receipt. A resolved receipt cannot reopen the case. It yields INVALID_STATE if still visible or NOT_FOUND after loss of access.
+- Preserve the quest state and set `on_hold` in the report transaction. The existing trigger clears the handover digest. Reads, chat and mutations honor the hold. Expiry and abort still end intake. They leave the protected assignment and custody in place.
+- Staff actions recheck permissions after locks, then check the open report, assignment and state. Dismissal removes the hold and runs deadline reconciliation without restoring old codes. Verified uncollected cancellation uses the ordinary assignment release guard. A documented return records `returned_at` and CANCELLED history while retaining collection. Documented delivery records `completed_at` and COMPLETED. Neither action fabricates code verification. Completed history is immutable.
+- The report retains resolution, operator, time, reason and applicable confirmation or evidence reference. The STAFF_RESOLVED event links back through the report UUID and records the outcome. Account deactivation records actor, profile and reason without deleting or transferring any work. No public administrative endpoint exists.

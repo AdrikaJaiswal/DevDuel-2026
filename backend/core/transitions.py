@@ -17,12 +17,12 @@ def record(
     *, actor_id: int | None, action: str, new_status: str, old_status: str = "",
     quest_id: UUID | None = None, run_id: UUID | None = None, request_id: UUID,
     recipient_id: int | None = None, kind: str = "", reason: str = "",
-    notify_actor: bool = False,
+    notify_actor: bool = False, additional_recipient_id: int | None = None,
 ) -> Event:
     if not transaction.get_connection().in_atomic_block:
         raise unavailable()
-    recipients = (recipient_id, actor_id) if notify_actor else (recipient_id,)
-    for recipient in recipients:
+    recipients = (recipient_id, actor_id if notify_actor else None, additional_recipient_id)
+    for recipient in dict.fromkeys(recipients):
         if recipient is None:
             continue
         from comms.services import notify
@@ -36,7 +36,8 @@ def record(
                     or exc.args != ("Notice storage is pending the comms migration.",)):
                 raise unavailable() from exc
             logger.warning("Comms storage pending. Recording core transition only.")
-            reason = "NOTICE_PENDING"
+            # Do not replace a staff decision with the temporary storage marker.
+            reason = reason or "NOTICE_PENDING"
     return Event(
         actor_id=actor_id, action=action, old_status=old_status, new_status=new_status,
         quest_id=quest_id, run_id=run_id, request_id=request_id, reason=reason,
