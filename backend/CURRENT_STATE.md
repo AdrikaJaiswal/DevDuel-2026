@@ -1,6 +1,6 @@
 # Pingo handoff • 28 December 2026
 
-**Phase 1 runs locally.** Integration owner Karthikk. Branch `feature/pingo-foundation`, base commit `4661f777214c08f874bad8528a8476b71e505c7a`. Find the foundation SHA with `git log -1 --diff-filter=A --format=%H -- backend/core/migrations/0001_initial.py` from the repository root. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 1 runs locally.** Integration owner Karthikk. Branch `feature/pingo-foundation`, base commit `4661f777214c08f874bad8528a8476b71e505c7a`. After fetching the shared branch, verify its latest passing commit with `git rev-parse origin/feature/pingo-foundation` and the Backend workflow. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -51,7 +51,8 @@ From `backend/` with `.venv/bin/python` as the interpreter
 - `manage.py test` passed **44/44** on disposable PostgreSQL `test_pingo`, which Django removed. This includes six concurrent login attempts with five allowed, one limited. The local role needs CREATEDB. Never authorize replacement of an existing test database containing work.
 - `manage.py spectacular --validate --fail-on-warn --file /dev/null` passed. Both `python3 check_contract.py` and `python3.11 check_contract.py` from the root verified three JSON examples. `-m pip check` found no broken requirements.
 - With the development server running, `.venv/bin/python tests/smoke_http.py` passed with two independent cookie jars, including CSRF rejection, login, session, locations, logout, re-login and revocation. Allow 60 seconds between repeated runs for the shared login limit. Swagger HTML, four local assets and the five-path schema returned 200. Generated JavaScript syntax and CSRF interception were checked separately. The browser automation host was unavailable for interactive rendering.
-- Local `bash build.sh` with the pinned environment and production flags completed. `manage.py check --deploy` reported only `security.W021` with preload intentionally off. With temporary independent secrets and preload enabled for the check, `check --deploy --fail-level WARNING` passed. Loopback Gunicorn verified proxy headers, secure cookies, protected docs, WhiteNoise and direct 200/503 probes with a valid and an absent database socket. No public TLS or hosting test. GitHub Actions and Render YAML were checked locally only.
+- The first GitHub Actions run exposed a missing admin CSS manifest on clean checkouts. Development and CI use Django static file finders. Production uses WhiteNoise and requires `collectstatic` during the build.
+- Local `bash build.sh` with the pinned environment and production flags completed. `manage.py check --deploy` reported only `security.W021` with preload intentionally off. With temporary independent secrets and preload enabled for the check, `check --deploy --fail-level WARNING` passed. Loopback Gunicorn verified proxy headers, secure cookies, protected docs, WhiteNoise and direct 200/503 probes with a valid and an absent database socket. No public TLS or hosting test. Render YAML was checked locally only.
 
 ## Next owner and limits
 
