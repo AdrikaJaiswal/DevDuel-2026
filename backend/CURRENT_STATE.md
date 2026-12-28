@@ -1,6 +1,6 @@
 # Pingo handoff • 29 December 2026
 
-**Phase 3C verified locally.** Integration owner Karthikk. Branch `feature/pingo-core`, base `7e99e55` (Phase 3B). Local work is unstaged. No deployed URL yet. Target submission is 29 December by 19:00 IST. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 4 core hardening verified locally.** Integration owner Karthikk. Clean starting point `f128073` on `feature/pingo-core` after Phase 3C. No deployed URL yet. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -67,7 +67,7 @@ From `backend/`, run `.venv/bin/python manage.py reconcile_expiry` once per minu
 
 Use one origin. Proxy `/api/` to `http://127.0.0.1:8000`, preserving the full path, Host, Origin, Cookie, Set-Cookie and X-CSRFToken. With a local UI at `http://localhost:5173` the proxy should preserve `Host: localhost:5173`. If the proxy must rewrite Host, add only the exact browser origin to local `CSRF_TRUSTED_ORIGINS` and restart Django. Forward `/admin/` and `/static/` if needed. No CORS or frontend build is configured.
 
-Use relative fetches with credentials. GET `/api/v1/auth/session` first. Keep `data.csrfToken` in memory, send it in `X-CSRFToken` on every JSON POST, and replace it after login and logout. Send `{}` on logout. Refresh the bootstrap on CSRF failure and respect Retry-After. Never cache API responses.
+Use relative fetches with credentials. GET `/api/v1/auth/session` first. Keep `data.csrfToken` in memory, send it in `X-CSRFToken` on every JSON POST, and replace it after login and logout. Send an explicit JSON object, including `{}` on logout and other empty actions. Duplicate keys and extra query parameters are invalid. Refresh the bootstrap on CSRF failure and respect Retry-After. Never cache API responses.
 
 ### Pickup example
 
@@ -105,6 +105,14 @@ Dismissal rechecks deadlines. Cancellation needs explicit verification of non-co
 
 ## Checks executed locally
 
+**Phase 4** passed **238/238** PostgreSQL tests in 42.364 s, including 48 workflow, mutation, report and lifecycle races, one concurrent login test and four multi-user loopback HTTP tests. Recheck focused coverage with `manage.py test tests.test_hardening tests.test_contract`. The full run used `manage.py test --verbosity 2`. Django removed the test database. Development counts stayed at four profiles, three locations, seven attempt windows and no workflow rows.
+
+`manage.py check --database default`, `makemigrations --check --dry-run`, `migrate --check`, strict `spectacular --validate --fail-on-warn`, `pip check`, `python3 check_contract.py` and `python3.11 check_contract.py` passed. OpenAPI matches all 21 core operations on 20 paths. Checked required fields, nullability, headers, examples, status codes and anonymous denial. Four communications operations remain.
+
+In a temporary checkout with synthetic configuration, all 23 migrations applied to a clean database. Offline `bash build.sh`, static collection, repeat seeding, two expiry passes, archive inventory, Gunicorn and WhiteNoise probes passed. The default deployment check reported only W021. Strict checks passed with temporary HSTS preload and student access disabled. With student access enabled, missing Notice storage correctly blocked release with `core.E001`. CI and Render YAML were checked locally. No remote CI, hosted TLS, scheduler, full restore or delivery verification.
+
+Measured SQL statements per authenticated request on disposable PostgreSQL data, including transaction control. Nonempty discovery 7 → 6, candidates 8 → 7, Ping 26 → 25, Add 31 → 30, report 29 → 27, report retry 21 → 20. Runner history stayed at five with 100 returned records. Public list queries omit parcel labels and participant password hashes.
+
 **Phase 3C** passed **220/220** PostgreSQL tests. The 38 new tests include 11 independent-connection races and a loopback HTTP flow with three student sessions and a disposable staff login. Focus with `manage.py test tests.test_reports tests.test_report_races tests.test_report_http`. Verified holds, quota, replay, invalidation, competing decisions, overdue filters, rollback, account deactivation and staff return without delivery. No permanent staff credentials were created.
 
 `manage.py check --database default`, `makemigrations --check --dry-run`, `migrate --check`, strict `spectacular --validate --fail-on-warn`, `python3 check_contract.py` and `python3.11 check_contract.py` passed. Schema comparison matched all 21 core operations on 20 paths. Four communications operations remain. Migration 0005 preserved existing development counts. Django removed the test database. Notification calls were verified with mocks. Live requests reached the placeholder. No integrated delivery, remote CI or deployment was verified.
@@ -138,4 +146,4 @@ From `backend/` with `.venv/bin/python` as the interpreter
 
 ## Next owner and limits
 
-[TEAMMATE_HANDOFF.md](TEAMMATE_HANDOFF.md) describes the notification and chat boundaries. Next integrate the teammate's Notice storage and verify delivery, replay and rollback with real Notice rows. Chat and notification routes remain pending even when `canChat` indicates eligibility. Phase 4 can integrate the four pending messages and notifications operations, check actual delivery and rollback, and rehearse the end-to-end client flow. Staff provisioning, expiry scheduling and release verification remain operator work. See [DECISIONS.md](DECISIONS.md) for transaction guarantees and [DEPLOYMENT.md](DEPLOYMENT.md) for optional hosting.
+Next apply the teammate's Notice migration in a disposable integration database. Verify the targeted Ask insert, replay and rollback using [the handoff](TEAMMATE_HANDOFF.md#pickup-integration). Then verify the four comms routes and rehearse the browser flow with the frontend team. Keep chat and notifications unavailable in the UI even when `canChat` signals eligibility. Staff provisioning, scheduling, backups and hosting remain operator work. See [DEPLOYMENT.md](DEPLOYMENT.md).

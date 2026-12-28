@@ -2,10 +2,9 @@ from uuid import UUID
 
 from django.views.decorators.debug import sensitive_variables
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
-from rest_framework.views import APIView
 
 from . import custody, reports, schema, workflow_reads as reads, workflows
-from .api import ApiError, mutation, ok
+from .api import ApiError, CoreView, mutation, ok
 from .workflow_serializers import (
     AddInput, AskInput, CollectInput, EmptyInput, Issuance, PingInput, PublicId, QuestDetail,
     QuestOutput, ReportInput, ReportReceipt, RunOutput, SkipInput, VerifyInput,
@@ -16,18 +15,17 @@ KEY = OpenApiParameter(
     description="Fresh UUID per intent. Reuse it and the original body when retrying.",
 )
 WRITE = [schema.CSRF, KEY]
-EMPTY = {"application/json": {"type": "object", "additionalProperties": False}}
+EMPTY = {"application/json": {"type": "object", "additionalProperties": False, "example": {}}}
 QUEST = schema.envelope("QuestResponse", "data", QuestOutput())
 QUESTS = schema.envelope("QuestListResponse", "data", QuestOutput(many=True))
 DETAIL = schema.envelope("QuestDetailResponse", "data", QuestDetail())
-LOCATION = "a101a101-1234-4134-9123-000000000001"
 
 
-def responses(output, *, status=200, errors=None):
+def responses(output, example, *, status=200, errors=None, alternatives=None):
     codes = {400: "INVALID", 401: "LOGIN_REQUIRED", 404: "NOT_FOUND", 503: "UNAVAILABLE"}
     codes.update(errors or {})
     return {
-        status: output,
+        status: schema.success(output, example, **(alternatives or {})),
         **{code: OpenApiResponse(response=schema.ERROR, description=description)
            for code, description in codes.items()},
     }
@@ -40,18 +38,21 @@ def param(request, name):
     return params[name]
 
 
-class AskView(APIView):
+class AskView(CoreView):
     serializer_class = AskInput
     authorize_mutation = staticmethod(workflows.prepare_ask)
 
     @extend_schema(
         summary="Ask for pickup, optionally reserving a specific run",
         request=AskInput, parameters=[*WRITE, schema.RETRY],
-        examples=[OpenApiExample("Open request", request_only=True, value={
-            "locationId": LOCATION, "parcelRef": "PKG-DEMO1", "size": "SMALL",
-            "prepaid": True, "authorized": True,
-        })],
-        responses=responses(QUEST, status=201, errors={
+        examples=[
+            OpenApiExample(name, request_only=True, value={
+                "locationId": schema.LOCATION, "parcelRef": "PKG-DEMO1", "size": "SMALL",
+                "prepaid": True, "authorized": True, **target,
+            })
+            for name, target in (("Open request", {}), ("Reserve a slot", {"runId": schema.RUN["id"]}))
+        ],
+        responses=responses(QUEST, schema.PENDING, status=201, alternatives={"Reserved": schema.HELD}, errors={
             403: "CSRF, SELF", 409: "DUPLICATE, FULL, CLOSED, KEY_REUSED",
             410: "EXPIRED", 429: "LIMITED",
         }),
@@ -67,18 +68,21 @@ class AskView(APIView):
         return reads.quest_data(user, resource_id)
 
 
-class MyQuestsView(APIView):
+class MyQuestsView(CoreView):
+    accepts_query = True
     @extend_schema(
         summary="My requests or runner history",
         parameters=[OpenApiParameter("as", str, enum=["requester", "runner"], required=True)],
-        responses=responses(QUESTS),
+        responses=responses(QUESTS, [schema.ACCEPTED]),
     )
     def get(self, request):
         return ok(QuestOutput(reads.mine(request.user, param(request, "as")), many=True).data)
 
 
-class QuestDetailView(APIView):
-    @extend_schema(summary="Participant-only quest details", responses=responses(DETAIL))
+class QuestDetailView(CoreView):
+    @extend_schema(summary="Participant-only quest details", responses=responses(DETAIL, {
+        "quest": schema.ACCEPTED, "parcelRef": "PKG-DEMO1", "canChat": True,
+    }))
     def get(self, request, q: UUID):
         return ok(reads.detail(request.user, q))
 
@@ -87,14 +91,15 @@ RUN = schema.envelope("RunResponse", "data", RunOutput())
 RUNS = schema.envelope("RunListResponse", "data", RunOutput(many=True))
 
 
-class RunsView(APIView):
+class RunsView(CoreView):
+    accepts_query = True
     serializer_class = PingInput
     authorize_mutation = staticmethod(workflows.prepare_ping)
 
     @extend_schema(
         summary="Available runs at a pickup location, excluding your own",
         parameters=[OpenApiParameter("locationId", UUID, required=True)],
-        responses=responses(RUNS),
+        responses=responses(RUNS, [schema.RUN]),
     )
     def get(self, request):
         location_id = PublicId().run_validation(param(request, "locationId"))
@@ -104,9 +109,9 @@ class RunsView(APIView):
         summary="Ping to offer pickup capacity",
         parameters=[*WRITE, schema.RETRY], request=PingInput,
         examples=[OpenApiExample("Offer pickup", request_only=True, value={
-            "locationId": LOCATION, "capacity": 2, "durationMinutes": 10,
+            "locationId": schema.LOCATION, "capacity": 2, "durationMinutes": 10,
         })],
-        responses=responses(RUN, status=201, errors={
+        responses=responses(RUN, schema.RUN, status=201, errors={
             403: "CSRF", 409: "RUN_EXISTS, CLOSED, KEY_REUSED", 429: "LIMITED",
         }),
     )
@@ -121,22 +126,22 @@ class RunsView(APIView):
         return reads.run_data(user, resource_id)
 
 
-class MyRunsView(APIView):
-    @extend_schema(summary="My current and recent runs", responses=responses(RUNS))
+class MyRunsView(CoreView):
+    @extend_schema(summary="My current and recent runs", responses=responses(RUNS, [schema.RUN]))
     def get(self, request):
         return ok(RunOutput(reads.my_runs(request.user), many=True).data)
 
 
-class CandidatesView(APIView):
+class CandidatesView(CoreView):
     @extend_schema(
         summary="Eligible pickup previews with this run's holds first",
-        responses=responses(QUESTS, errors={409: "CLOSED", 410: "EXPIRED"}),
+        responses=responses(QUESTS, [schema.PENDING], errors={409: "CLOSED", 410: "EXPIRED"}),
     )
     def get(self, request, r: UUID):
         return ok(QuestOutput(reads.candidates(request.user, r), many=True).data)
 
 
-class AddView(APIView):
+class AddView(CoreView):
     serializer_class = AddInput
     authorize_mutation = staticmethod(workflows.prepare_candidate)
 
@@ -144,9 +149,9 @@ class AddView(APIView):
         summary="Accept a pending request or convert your own reservation",
         parameters=WRITE, request=AddInput,
         examples=[OpenApiExample("Accept candidate", request_only=True, value={
-            "runId": "b202b202-1234-4134-9123-000000000002", "expectedStatus": "PENDING",
+            "runId": schema.RUN["id"], "expectedStatus": "PENDING",
         })],
-        responses=responses(QUEST, errors={
+        responses=responses(QUEST, schema.ACCEPTED, errors={
             403: "CSRF, SELF, FORBIDDEN",
             409: "TAKEN, FULL, CLOSED, INVALID_STATE, ON_HOLD, KEY_REUSED", 410: "EXPIRED",
         }),
@@ -162,7 +167,7 @@ class AddView(APIView):
         return reads.accepted_data(user, access, resource_id)
 
 
-class RunnerCustodyView(APIView):
+class RunnerCustodyView(CoreView):
     authorize_mutation = staticmethod(custody.prepare_runner)
 
     def mutation_data(self, *, user, access, resource_id):
@@ -176,7 +181,10 @@ class CollectView(RunnerCustodyView):
         summary="Confirm authorized pickup for the current assignment",
         description="The assigned runner must confirm permission before the run deadline.",
         parameters=WRITE, request=CollectInput,
-        responses=responses(QUEST, errors={
+        examples=[OpenApiExample("Confirm pickup", request_only=True, value={
+            "assignmentId": schema.ACCEPTED["assignmentId"], "authorized": True,
+        })],
+        responses=responses(QUEST, schema.ACCEPTED | {"status": "COLLECTED"}, errors={
             403: "CSRF, FORBIDDEN", 409: "INVALID_STATE, CLOSED, ON_HOLD, KEY_REUSED",
             410: "EXPIRED",
         }),
@@ -186,7 +194,7 @@ class CollectView(RunnerCustodyView):
         return custody.collect(request.user, access, UUID(request.headers["Idempotency-Key"]))
 
 
-class CodeView(APIView):
+class CodeView(CoreView):
     serializer_class = EmptyInput
     authorize_mutation = staticmethod(custody.prepare_issue)
 
@@ -198,7 +206,7 @@ class CodeView(APIView):
         ),
         parameters=[*WRITE, schema.RETRY],
         request=EMPTY,
-        responses=responses(schema.envelope("IssuanceResponse", "data", Issuance()), errors={
+        responses=responses(schema.envelope("IssuanceResponse", "data", Issuance()), schema.ISSUANCE, errors={
             403: "CSRF", 409: "INVALID_STATE, ON_HOLD, CODE_ALREADY_ISSUED, KEY_REUSED",
             429: "LIMITED",
         }),
@@ -218,7 +226,10 @@ class VerifyView(RunnerCustodyView):
             "for ten minutes. Retry the same intent with its original key and body."
         ),
         parameters=[*WRITE, schema.RETRY], request=VerifyInput,
-        responses=responses(QUEST, errors={
+        examples=[OpenApiExample("Synthetic receipt", request_only=True, value={
+            "assignmentId": schema.ACCEPTED["assignmentId"], "code": schema.ISSUANCE["code"],
+        })],
+        responses=responses(QUEST, schema.ACCEPTED | {"status": "COMPLETED"}, errors={
             403: "CSRF", 409: "INVALID_STATE, ON_HOLD, CODE_INVALID, KEY_REUSED",
             410: "CODE_EXPIRED", 429: "LIMITED",
         }),
@@ -231,12 +242,13 @@ class VerifyView(RunnerCustodyView):
         )
 
 
-RUN_ACTION = responses(RUN, errors={
-    403: "CSRF", 409: "INVALID_STATE, KEY_REUSED", 410: "EXPIRED",
-})
+def run_action(status):
+    return responses(RUN, schema.RUN | {"status": status, "available": 0}, errors={
+        403: "CSRF", 409: "INVALID_STATE, KEY_REUSED", 410: "EXPIRED",
+    })
 
 
-class RunActionView(APIView):
+class RunActionView(CoreView):
     serializer_class = EmptyInput
     authorize_mutation = staticmethod(workflows.prepare_run)
 
@@ -248,7 +260,7 @@ class LockView(RunActionView):
     @extend_schema(
         summary="Stop intake and release holds, preserving accepted pickups",
         description="Only the owner of an open run can lock it. An empty locked run closes.",
-        parameters=WRITE, request=EMPTY, responses=RUN_ACTION,
+        parameters=WRITE, request=EMPTY, responses=run_action("LOCKED"),
     )
     @mutation("lock")
     def post(self, request, r: UUID, *, data, access):
@@ -261,7 +273,7 @@ class AbortView(RunActionView):
     @extend_schema(
         summary="End an open or locked run and release uncollected pickups",
         description="Owner only. Collected or protected work stays linked.",
-        parameters=WRITE, request=EMPTY, responses=RUN_ACTION,
+        parameters=WRITE, request=EMPTY, responses=run_action("ABORTED"),
     )
     @mutation("abort")
     def post(self, request, r: UUID, *, data, access):
@@ -270,14 +282,15 @@ class AbortView(RunActionView):
         )
 
 
-class SkipView(APIView):
+class SkipView(CoreView):
     serializer_class = SkipInput
     authorize_mutation = staticmethod(workflows.prepare_candidate)
 
     @extend_schema(
         summary="Dismiss a candidate for this run and release its reservation",
         parameters=WRITE, request=SkipInput,
-        responses=responses(QUEST, errors={
+        examples=[OpenApiExample("Dismiss candidate", request_only=True, value={"runId": schema.RUN["id"]})],
+        responses=responses(QUEST, schema.PENDING, errors={
             403: "CSRF, SELF, FORBIDDEN",
             409: "TAKEN, FULL, CLOSED, INVALID_STATE, ON_HOLD, KEY_REUSED", 410: "EXPIRED",
         }),
@@ -292,13 +305,13 @@ class SkipView(APIView):
         return reads.skipped_data(user, access, resource_id)
 
 
-class CancelView(APIView):
+class CancelView(CoreView):
     serializer_class = EmptyInput
     authorize_mutation = staticmethod(workflows.prepare_cancel)
 
     @extend_schema(
         summary="Cancel your pending, held or accepted request before collection",
-        parameters=WRITE, request=EMPTY, responses=responses(QUEST, errors={
+        parameters=WRITE, request=EMPTY, responses=responses(QUEST, schema.PENDING | {"status": "CANCELLED"}, errors={
             403: "CSRF", 409: "INVALID_STATE, ON_HOLD, KEY_REUSED", 410: "EXPIRED",
         }),
     )
@@ -312,7 +325,7 @@ class CancelView(APIView):
         return reads.quest_data(user, resource_id)
 
 
-class ReportView(APIView):
+class ReportView(CoreView):
     serializer_class = ReportInput
     authorize_mutation = staticmethod(reports.prepare_report)
 
@@ -321,7 +334,8 @@ class ReportView(APIView):
         description="Participants only. One open report per pickup and three reports per account per hour.",
         parameters=[*WRITE, schema.RETRY], request=ReportInput,
         examples=[OpenApiExample("Report a pickup", request_only=True, value={"reason": "UNRESPONSIVE"})],
-        responses=responses(schema.envelope("ReportResponse", "data", ReportReceipt()), status=201,
+        responses=responses(schema.envelope("ReportResponse", "data", ReportReceipt()),
+                            {"id": "f606f606-1234-4134-9123-000000000006", "status": "OPEN"}, status=201,
                             errors={403: "CSRF", 409: "DUPLICATE, ON_HOLD, INVALID_STATE, KEY_REUSED",
                                     410: "EXPIRED", 429: "LIMITED"}),
     )

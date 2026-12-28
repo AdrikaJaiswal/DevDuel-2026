@@ -42,10 +42,22 @@ class SettingsTests(SimpleTestCase):
         shared = secrets.token_urlsafe(48)
         for bad in (
             {"SECRET_KEY": ""}, {"HANDOVER_SECRET": ""},
+            {"SECRET_KEY": "x" * 64}, {"HANDOVER_SECRET": "django-insecure-" + shared},
             {"SECRET_KEY": shared, "HANDOVER_SECRET": shared},
             {"DATABASE_URL": "sqlite://:memory:"}, {"ALLOWED_HOSTS": "*"},
+            {"ALLOWED_HOSTS": ".example.invalid"}, {"ALLOWED_HOSTS": "stage.example.invalid:443"},
             {"CSRF_TRUSTED_ORIGINS": "https://*.invalid"},
             {"CSRF_TRUSTED_ORIGINS": "http://stage.example.invalid"},
+            {"CSRF_TRUSTED_ORIGINS": "https://.example.invalid"},
+            {"CSRF_TRUSTED_ORIGINS": "https://example.invalid/path"},
+            {"CSRF_TRUSTED_ORIGINS": "https://example.invalid:99999"},
+            {"CSRF_TRUSTED_ORIGINS": "https://"},
         ):
             with self.subTest(keys=list(bad)), self.assertRaises(ImproperlyConfigured):
                 self.load(**bad)
+
+    def test_explicit_production_never_reads_local_secrets(self):
+        with patch.dict(os.environ, {"DEBUG": "false"}, clear=True), patch("environ.Env.read_env") as read:
+            with self.assertRaises(ImproperlyConfigured):
+                runpy.run_path(str(settings.BASE_DIR / "config/settings.py"))
+            read.assert_not_called()

@@ -45,7 +45,11 @@ def reconcile_locked(run_ids: Collection[UUID], quest_ids: Collection[UUID], at:
     # Ignore any discovery that moved outside this lock set. A writer will retry
     # from discovery if it needs that new linkage.
     subjects = Q(pk__in=quest_ids, run__isnull=True) | Q(run_id__in=run_ids)
-    due = Quest.objects.filter(subjects, _due(at), on_hold=False).annotate(parent_status=F("run__status"))
+    due = (
+        Quest.objects.filter(subjects, _due(at), on_hold=False)
+        .only("requester_id", "run_id", "status", "expires_at", "on_hold")
+        .annotate(parent_status=F("run__status"))
+    )
     # A dismissed hold can outlive an abort. Preserve why the assignment actually ended.
     aborted, elapsed = [], []
     for quest in due:

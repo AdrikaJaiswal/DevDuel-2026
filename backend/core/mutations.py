@@ -227,6 +227,10 @@ def _apply(
     data: dict, access: Model, record: Replay, replaying: bool,
 ) -> Response | APIException:
     actor = request.user
+    # Keep reconciliation outside this savepoint even for a disputed pickup.
+    # Issuance replay only authorizes the requester to receive a denial.
+    if intent.scope in {"collect", "verify", "code"} and isinstance(access, Assignment) and access.quest.on_hold:
+        raise ApiError("ON_HOLD", "This request is on hold.", 409)
     if replaying:
         if intent.scope == "code":
             raise ApiError("CODE_ALREADY_ISSUED", "The code was already issued.", 409)

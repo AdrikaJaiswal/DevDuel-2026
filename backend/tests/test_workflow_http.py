@@ -12,6 +12,7 @@ from . import smoke_http
 from .test_workflows import ask_body, ping_body
 
 
+@override_settings(DEBUG=True)  # Exercise the development-only comms placeholder.
 class StudentHTTPCase(LiveServerTestCase):
     host = "127.0.0.1"
 

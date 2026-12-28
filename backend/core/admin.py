@@ -36,9 +36,11 @@ class InspectionAdmin(admin.ModelAdmin):
 
     def lookup_allowed(self, lookup, value, request=None):
         # Hidden values must not become searchable through crafted changelist filters.
-        if lookup.split("__", 1)[0] in {
-            "parcel_ref", "evidence", "resolution_reason", "resolved_by", "user", "handover"
-        }:
+        hidden = {
+            "parcel_ref", "evidence", "resolution_reason", "resolved_by", "user", "handover",
+            "runner", "requester", "reporter",
+        }
+        if any(part.removesuffix("_id") in hidden for part in lookup.split("__")):
             return False
         return super().lookup_allowed(lookup, value, request)
 

@@ -5,6 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from django.apps import apps
+from django.conf import settings
 from django.db import transaction
 
 from .api import unavailable
@@ -32,9 +33,9 @@ def record(
         except NotImplementedError as exc:
             # Only the exact Phase 1 sentinel is expected before comms is merged.
             # Never absorb exceptions from an installed Notice implementation.
-            if (apps.get_app_config("comms").models.get("notice") is not None
+            if (not settings.DEBUG or apps.get_app_config("comms").models.get("notice") is not None
                     or exc.args != ("Notice storage is pending the comms migration.",)):
-                raise unavailable() from exc
+                raise unavailable() from None
             logger.warning("Comms storage pending. Recording core transition only.")
             # Do not replace a staff decision with the temporary storage marker.
             reason = reason or "NOTICE_PENDING"
