@@ -1,0 +1,84 @@
+"""Shared v1 response helpers. Only explicit, client-safe messages reach the wire."""
+
+from functools import wraps
+
+from django.db import InterfaceError, OperationalError
+from django.http import Http404
+from django.utils import timezone
+from rest_framework import exceptions
+from rest_framework.response import Response
+from rest_framework.views import exception_handler as drf_exception_handler
+
+from .authentication import CsrfDenied
+
+
+def _time():
+    return timezone.now().isoformat().replace("+00:00", "Z")
+
+
+def ok(data, status=200):
+    return Response({"data": data, "serverTime": _time()}, status=status)
+
+
+def error_body(code, message, fields=None):
+    return {
+        "error": {"code": code, "message": message, "fields": fields or {}},
+        "serverTime": _time(),
+    }
+
+
+class ApiError(exceptions.APIException):
+    def __init__(self, code, message, status, fields=None):
+        super().__init__(message, code)
+        self.code = code
+        self.status_code = status
+        self.fields = fields
+
+
+def unavailable():
+    return ApiError("UNAVAILABLE", "Service temporarily unavailable.", 503)
+
+
+def exception_handler(exc, context):
+    if isinstance(exc, (OperationalError, InterfaceError)):
+        exc = unavailable()
+    response = drf_exception_handler(exc, context)
+    if response is None:
+        return None  # Preserve Django's exception handling for unexpected failures.
+    if isinstance(exc, ApiError):
+        body = error_body(exc.code, str(exc.detail), exc.fields)
+    elif isinstance(exc, CsrfDenied):
+        body = error_body("CSRF", "Refresh the session and try again.")
+    elif isinstance(exc, exceptions.Throttled):
+        body = error_body("LIMITED", "Too many attempts. Try again later.")
+    elif isinstance(exc, (Http404, exceptions.NotFound)):
+        body = error_body("NOT_FOUND", "Resource not found.")
+    elif response.status_code == 401:
+        body = error_body("LOGIN_REQUIRED", "Please sign in.")
+    elif response.status_code == 403:
+        body = error_body("FORBIDDEN", "Access denied.")
+    elif isinstance(exc, exceptions.ValidationError):
+        errors = exc.detail if isinstance(exc.detail, dict) else {"nonFieldErrors": exc.detail}
+        fields = {
+            key: str(value[0] if isinstance(value, list) else value)
+            for key, value in errors.items()
+        }
+        body = error_body("INVALID", "Check the submitted fields.", fields)
+    else:
+        if isinstance(exc, exceptions.UnsupportedMediaType):
+            response.status_code = 400
+        body = error_body("INVALID", "Invalid request.")
+    response.data = body
+    return response
+
+
+def mutation(scope):
+    """Block non-auth writes until Phase 2 implements atomic replay and throttling."""
+    def decorate(view):
+        @wraps(view)
+        def blocked(*args, **kwargs):
+            raise unavailable()
+
+        return blocked
+
+    return decorate
