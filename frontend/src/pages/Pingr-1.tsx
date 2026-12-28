@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { getPings } from './pingStore';
 
 export type PingQuest = { key: string; date: string; place: string; phone: string; done: boolean };
 
@@ -40,7 +41,10 @@ function today() {
 
 export default function Pingr() {
   const navigate = useNavigate();
-  const [quests, setQuests] = useState(sample);
+  const [quests, setQuests] = useState<PingQuest[]>(() => {
+    const saved = getPings();
+    return saved.length > 0 ? saved : sample;
+  });
   const [editing, setEditing] = useState<string | null>(null);
 
   function update(key: string, field: 'date' | 'place' | 'phone', value: string) {
