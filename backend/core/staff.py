@@ -21,8 +21,8 @@ DEACTIVATE = ("core.view_profile", "core.deactivate_student")
 
 
 def _check_note(value: str) -> None:
-    if re.search(r"@|://|(?:\d[ -]?){6}|\b(?:password|otp|pin|token)\b", value, re.I):
-        raise ValidationError("Omit contact details, links, codes and credentials.")
+    if re.search(r"@|://|PKG-[A-Z0-9]{4,12}|(?:\d[ -]?){6}|\b(?:password|otp|pin|token)\b", value, re.I):
+        raise ValidationError("Omit parcel labels, contact details, links, codes and credentials.")
 
 
 class ReasonForm(forms.Form):

@@ -19,7 +19,7 @@ from core.services import limit_login
 from .support import FoundationCase
 
 
-@override_settings(DEMO_MODE=True)
+@override_settings(DEMO_MODE=True, DEBUG=True)
 class SeedTests(TestCase):
     def setUp(self):
         credentials = {f"DEMO_{name.upper()}_PASSWORD": secrets.token_urlsafe(24)
@@ -71,6 +71,16 @@ class SeedTests(TestCase):
         with self.assertRaises(CommandError):
             self.seed()
         self.assertFalse(User.objects.exists())
+
+    @override_settings(DEBUG=False)
+    def test_hosted_demo_requires_intentional_opt_in_and_demo_mode(self):
+        with self.assertRaisesMessage(CommandError, "--allow-production"):
+            self.seed()
+        with self.settings(DEMO_MODE=False), self.assertRaises(CommandError):
+            call_command("seed_demo", "--allow-production", stdout=StringIO())
+        self.assertFalse(User.objects.exists())
+        call_command("seed_demo", "--allow-production", stdout=StringIO())
+        self.assertEqual(Profile.objects.filter(is_demo=True).count(), 4)
 
 
 class AdminTests(FoundationCase):

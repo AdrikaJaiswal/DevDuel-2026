@@ -1,28 +1,51 @@
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import environ
 from django.core.exceptions import ImproperlyConfigured
+from django.http.request import split_domain_port
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 env = environ.Env()
-env.read_env(BASE_DIR / ".env", overwrite=False)
+# A release explicitly sets DEBUG=false. Never fill gaps from a developer file.
+if "DEBUG" not in os.environ or env.bool("DEBUG"):
+    env.read_env(BASE_DIR / ".env", overwrite=False)
 
 DEBUG = env.bool("DEBUG", default=False)
 SECRET_KEY = env("SECRET_KEY")
 HANDOVER_SECRET = env("HANDOVER_SECRET")
 if not SECRET_KEY or not HANDOVER_SECRET or SECRET_KEY == HANDOVER_SECRET:
     raise ImproperlyConfigured("Set distinct non-empty SECRET_KEY and HANDOVER_SECRET.")
-if not DEBUG and min(len(SECRET_KEY), len(HANDOVER_SECRET)) < 50:
+if not DEBUG and any(
+    len(value.strip()) < 50 or len(set(value)) < 5 or value.startswith("django-insecure-")
+    for value in (SECRET_KEY, HANDOVER_SECRET)
+):
     raise ImproperlyConfigured("Use independently generated secrets of at least 50 characters.")
+
+
+def _explicit_origin(origin):
+    try:
+        parsed = urlsplit(origin)
+        domain, _ = split_domain_port(parsed.netloc)
+        return (
+            parsed.scheme in (("http", "https") if DEBUG else ("https",))
+            and domain and not domain.startswith(".")
+            and (parsed.port is None or parsed.port > 0)
+            and origin == f"{parsed.scheme}://{parsed.netloc}"
+        )
+    except ValueError:
+        return False
+
 
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS")
 CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
-if not ALLOWED_HOSTS or any(not host or "*" in host for host in ALLOWED_HOSTS):
-    raise ImproperlyConfigured("List explicit ALLOWED_HOSTS.")
-if any(
-    "*" in origin or (not DEBUG and not origin.startswith("https://"))
-    for origin in CSRF_TRUSTED_ORIGINS
+if not ALLOWED_HOSTS or any(
+    not host or host.startswith(".") or split_domain_port(host) != (host.lower(), "")
+    for host in ALLOWED_HOSTS
 ):
+    raise ImproperlyConfigured("List explicit ALLOWED_HOSTS.")
+if not all(_explicit_origin(origin) for origin in CSRF_TRUSTED_ORIGINS):
     raise ImproperlyConfigured("Use explicit trusted origins and HTTPS in production.")
 
 DEMO_MODE = env.bool("DEMO_MODE", default=False)
@@ -54,8 +77,8 @@ INSTALLED_APPS = [
     "comms",
 ]
 MIDDLEWARE = [
-    "django.middleware.security.SecurityMiddleware",
     "core.middleware.ApiResponseMiddleware",
+    "django.middleware.security.SecurityMiddleware",
     *([] if DEBUG else ["whitenoise.middleware.WhiteNoiseMiddleware"]),
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -91,6 +114,17 @@ AUTH_PASSWORD_VALIDATORS = [
 TIME_ZONE = "UTC"
 USE_TZ = True
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+# Django's default request logs can contain URLs, submitted values and SQL diagnostics.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"safe": {"()": "config.logging.SafeRequestFormatter"}},
+    "handlers": {"safe": {"class": "logging.StreamHandler", "formatter": "safe"}},
+    "loggers": {
+        name: {"handlers": ["safe"], "level": "WARNING", "propagate": False}
+        for name in ("django.request", "django.server", "django.security", "django.db.backends")
+    },
+}
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 # Fresh development and CI checkouts use Django's static file finders.
@@ -118,17 +152,25 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
+    "URL_FORMAT_OVERRIDE": None,
     "EXCEPTION_HANDLER": "core.api.exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 SPECTACULAR_SETTINGS = {
+    "ENUM_NAME_OVERRIDES": {"ConsentEnum": [(True, True)]},
+    "POSTPROCESSING_HOOKS": [
+        "drf_spectacular.hooks.postprocess_schema_enums",
+        "core.schema.contract_objects",
+    ],
     "TITLE": "Pingo API",
     "VERSION": "1.0",
     "DESCRIPTION": (
         "Use same-origin cookies. GET /api/v1/auth/session first. Send its csrfToken "
         "in X-CSRFToken on every POST, including login. Replace it after login and "
         "logout. Swagger reads the current CSRF cookie automatically. "
-        "Student sessions only. All timestamps are UTC."
+        "Student sessions only. Use a UUID Idempotency-Key for each non-auth POST intent. "
+        "Retry with the same key and JSON within 24 hours. Lists return up to 100 newest "
+        "items. All timestamps are UTC. Examples use synthetic identifiers and values."
     ),
     "SERVE_INCLUDE_SCHEMA": False,
     "SWAGGER_UI_DIST": "SIDECAR",

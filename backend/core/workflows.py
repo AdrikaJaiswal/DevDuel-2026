@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from django.contrib.auth.models import User
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
@@ -45,15 +45,18 @@ def _enabled(location: Location) -> None:
         raise ApiError("CLOSED", "This location is closed to new pickups.", 409)
 
 
-def _open_run(run_id: UUID, at: datetime) -> Run:
-    run = get_object_or_404(
-        with_availability(Run.objects.select_related("runner__profile", "location"), at), pk=run_id
+def _intake_run(run_id: UUID, at: datetime) -> Run:
+    rows = Run.objects.select_related("runner__profile", "location").defer(
+        "runner__password", "runner__email", "runner__first_name", "runner__last_name",
     )
+    return get_object_or_404(with_availability(rows, at), pk=run_id)
+
+
+def _require_open(run: Run, at: datetime) -> None:
     if run.status == RunStatus.EXPIRED or run.expires_at <= at:
         raise ApiError("EXPIRED", "This run has expired.", 410)
     if run.status != RunStatus.OPEN or not is_student(run.runner):
         raise ApiError("CLOSED", "This run is closed.", 409)
-    return run
 
 
 def _require_slot(run: Run) -> None:
@@ -63,9 +66,9 @@ def _require_slot(run: Run) -> None:
 
 def prepare_ask(*, user: User, data: dict, resource_id: UUID | None) -> Quest | Location | None:
     if resource_id:
-        prior = get_object_or_404(Quest, pk=resource_id, requester=user)
+        prior = get_object_or_404(Quest.objects.only("run_id"), pk=resource_id, requester=user)
         _lock(user, links={prior.pk: prior.run_id})
-        return get_object_or_404(Quest, pk=resource_id, requester=user)
+        return get_object_or_404(Quest.objects.only("id"), pk=resource_id, requester=user)
     conflicts = Quest.objects.filter(
         Q(requester=user) | Q(parcel_ref=data["parcelRef"]), status__in=LIVE_QUESTS
     )
@@ -88,7 +91,8 @@ def ask(*, user: User, data: dict, location: Location, request_id: UUID) -> UUID
     run = None
     hold_until = None
     if "runId" in data:
-        run = _open_run(data["runId"], at)
+        run = _intake_run(data["runId"], at)
+        _require_open(run, at)
         if run.runner_id == user.pk:
             raise ApiError("SELF", "You cannot request your own run.", 403)
         if run.location_id != location.pk:
@@ -101,12 +105,11 @@ def ask(*, user: User, data: dict, location: Location, request_id: UUID) -> UUID
         prepaid=True, authorized=True, created_at=at, expires_at=at + timedelta(minutes=30),
         status=QuestStatus.HELD if run else QuestStatus.PENDING, run=run, hold_until=hold_until,
     )
-    event = record(
+    record(
         actor_id=user.pk, action="ASK", new_status=quest.status, quest_id=quest.pk,
         run_id=quest.run_id, request_id=request_id,
         recipient_id=run.runner_id if run else None, kind="HELD",
-    )
-    event.save()
+    ).save()
     return quest.pk
 
 
@@ -122,8 +125,10 @@ def prepare_ping(*, user: User, data: dict, resource_id: UUID | None) -> Run | L
 def ping(*, user: User, data: dict, location: Location, request_id: UUID) -> UUID:
     _require_locks(user)
     _enabled(location)
-    unresolved = Assignment.objects.filter(run__runner=user, completed_at=None, released_at=None, returned_at=None)
-    if Run.objects.filter(runner=user, status__in=LIVE_RUNS).exists() or unresolved.exists():
+    unresolved = Assignment.objects.filter(
+        run_id=OuterRef("pk"), completed_at=None, released_at=None, returned_at=None
+    )
+    if Run.objects.filter(Q(status__in=LIVE_RUNS) | Exists(unresolved), runner=user).exists():
         raise ApiError("RUN_EXISTS", "Finish your current run or outstanding pickup first.", 409)
     at = timezone.now()
     run = Run.objects.create(
@@ -141,9 +146,11 @@ def prepare_candidate(*, user: User, data: dict, resource_id: UUID | None, q: UU
     if resource_id is not None and resource_id != q:
         raise NotFound()
     run = owned_run(user=user, run_id=data["runId"])
-    quest = get_object_or_404(Quest, pk=q)
+    quest = get_object_or_404(Quest.objects.only("run_id"), pk=q)
     _lock(user, links={q: quest.run_id}, runs=[run.pk], location_id=run.location_id)
-    current = get_object_or_404(Run, pk=run.pk, runner=user)
+    current = _intake_run(run.pk, timezone.now())
+    if current.runner_id != user.pk:
+        raise NotFound()
     if current.location_id != run.location_id:
         raise LinkChanged()
     return current
@@ -153,11 +160,14 @@ def _candidate(
     user: User, run: Run, quest_id: UUID, at: datetime, expected: str | None = None,
 ) -> Quest:
     _require_locks(user)
-    run = _open_run(run.pk, at)
+    _require_open(run, at)
     if run.runner_id != user.pk:
         raise NotFound()
     _enabled(run.location)
-    quest = Quest.objects.select_related("requester__profile").get(pk=quest_id)
+    quest = Quest.objects.select_related("requester__profile").defer(
+        "parcel_ref", "requester__password", "requester__email", "requester__first_name",
+        "requester__last_name",
+    ).get(pk=quest_id)
     if quest.requester_id == user.pk:
         raise ApiError("SELF", "You cannot act on your own pickup as runner.", 403)
     if quest.location_id != run.location_id:

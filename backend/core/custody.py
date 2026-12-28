@@ -70,14 +70,14 @@ def _prepare(user: User, q: UUID, *, assignment_id: UUID | None) -> Assignment:
         user=user, run_ids=[assignment.run_id], quest_ids=[q],
         assignment_ids=[assignment.pk], include_linked=True,
     )
-    current = get_object_or_404(rows.select_related("quest", "run"), pk=assignment.pk)
+    current = get_object_or_404(
+        rows.select_related("quest", "run").defer("quest__parcel_ref"), pk=assignment.pk
+    )
     if current.run_id != assignment.run_id:
         raise LinkChanged()
-    if current.quest.on_hold:
-        raise ApiError("ON_HOLD", "This request is on hold.", 409)
     # Reconcile before the action savepoint so a rejected late collect commits release.
     if reconcile_locked([current.run_id], [q], timezone.now()):
-        current = Assignment.objects.select_related("quest", "run").get(pk=current.pk)
+        current = Assignment.objects.select_related("quest", "run").defer("quest__parcel_ref").get(pk=current.pk)
     return current
 
 
@@ -95,7 +95,9 @@ def prepare_issue(*, user: User, data: dict, resource_id: UUID | None, q: UUID) 
         # Issuance retries only need proof of ownership to refuse redisclosure.
         return owned_quest(user=user, quest_id=q, for_write=True)
     quest = owned_quest(user=user, quest_id=q)
-    if quest.status != QuestStatus.COLLECTED:
+    # Reconcile an overdue uncollected assignment before refusing early issuance.
+    # _locked_handover still requires collection under the assignment lock.
+    if quest.status not in (QuestStatus.ACCEPTED, QuestStatus.COLLECTED):
         raise _invalid_state()
     return _prepare(user, q, assignment_id=None)
 
