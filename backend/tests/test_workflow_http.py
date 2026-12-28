@@ -72,3 +72,42 @@ class WorkflowHTTP(LiveServerTestCase):
         for browser in (a, b, runner):
             self.assertIsNone(browser.api("auth/logout", {})["user"])
             self.assertEqual(browser.api("runs/mine", expected=401), "LOGIN_REQUIRED")
+
+    def test_private_handover_over_http(self):
+        self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
+        gate = Location.objects.create(name="Test Gate")
+        requester, outsider, runner = [
+            self.login(name) for name in ("requester_1", "requester_2", "runner_1")
+        ]
+        quest = requester.api("quests", ask_body(gate), 201, key=uuid4())
+        path = f"quests/{quest['id']}"
+        run = runner.api("runs", ping_body(gate, capacity=1), 201, key=uuid4())
+        accepted = runner.api(path + "/accept", {
+            "runId": run["id"], "expectedStatus": quest["status"],
+        }, key=uuid4())
+        link = {"assignmentId": accepted["assignmentId"]}
+        permission = link | {"authorized": True}
+        self.assertEqual(outsider.api(path + "/collect", permission, 404, key=uuid4()), "NOT_FOUND")
+        collected = runner.api(path + "/collect", permission, key=uuid4())
+        self.assertEqual(collected["status"], "COLLECTED")
+        self.assertEqual(requester.api("locations")[0]["openSlots"], 0)
+        self.assertEqual(runner.api(path + "/code", {}, 404, key=uuid4()), "NOT_FOUND")
+        issue_key = uuid4()
+        issued = requester.api(path + "/code", {}, key=issue_key)
+        self.assertTrue(set(issued) == {"code", "expiresAt"})
+        self.assertTrue(issued["code"].isascii() and issued["code"].isdigit() and len(issued["code"]) == 6)
+        self.assertEqual(requester.api(path + "/code", {}, 409, key=issue_key), "CODE_ALREADY_ISSUED")
+        confirmation = link | {"code": issued["code"]}
+        self.assertEqual(outsider.api(path + "/verify", confirmation, 404, key=uuid4()), "NOT_FOUND")
+        verify_key = uuid4()
+        completed = runner.api(path + "/verify", confirmation, key=verify_key)
+        self.assertEqual(completed["status"], "COMPLETED")
+        self.assertTrue("code" not in completed)
+        self.assertEqual(runner.api(path + "/verify", confirmation, key=verify_key), completed)
+        self.assertEqual(runner.api(path + "/verify", confirmation, 409, key=uuid4()), "INVALID_STATE")
+        self.assertEqual(requester.api("locations")[0]["openSlots"], 1)
+        self.assertIsNone(runner.api(path)["parcelRef"])
+        self.assertFalse(requester.api(path)["canChat"])
+        self.assertEqual(outsider.api(path, expected=404), "NOT_FOUND")
+        for browser in (requester, runner, outsider):
+            self.assertIsNone(browser.api("auth/logout", {})["user"])

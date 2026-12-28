@@ -11,8 +11,9 @@ from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings
 from django.utils.timezone import now
 
-from core.models import Assignment, Event, Location, LoginWindow, Profile, Quest, Replay, Run
+from core.models import Assignment, Event, Handover, Location, LoginWindow, Profile, Quest, Replay, Run
 from core.services import location_summaries
+from .test_custody import incorrect
 from .test_mutation_races import worker
 from .test_mutations import send, student_client
 from .test_workflows import ASK, PING, accept_body, accept_url, ask_body, ping_body
@@ -192,3 +193,157 @@ class WorkflowRaces(TransactionTestCase):
         self.assertEqual(Event.objects.get().action, "EXPIRE_RUN")
         self.assertFalse(Assignment.objects.exists())
         self.assertFalse(Replay.objects.exists())
+
+    def custody(self, *, collected=True):
+        run = self.offer(self.r)
+        quest = self.pending(self.a, "PKG-SAFE1")
+        quest.status = "COLLECTED" if collected else "ACCEPTED"
+        quest.run = run
+        quest.save()
+        assignment = Assignment.objects.create(
+            quest=quest, run=run, accepted_at=now(), collected_at=now() if collected else None
+        )
+        return f"{ASK}/{quest.pk}", {"assignmentId": str(assignment.pk)}
+
+    def issued(self):
+        path, link = self.custody()
+        response = send(student_client(self.a), uuid4(), {}, path + "/code")
+        self.assertEqual(response.status_code, 200)
+        return path, link | {"code": response.json()["data"]["code"]}
+
+    def assert_completed_once(self):
+        assignment = Assignment.objects.get()
+        self.assertIsNotNone(assignment.completed_at)
+        self.assertEqual(assignment.completed_at, Handover.objects.get().used_at)
+        self.assertFalse(Handover.objects.get().digest)
+        self.assertEqual(Event.objects.filter(action="VERIFY").count(), 1)
+        self.assertEqual(Replay.objects.filter(scope="verify", status=200).count(), 1)
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertEqual(Quest.objects.get().status, "COMPLETED")
+        self.assertEqual(location_summaries()[0]["openSlots"], 1)
+
+    def test_simultaneous_collection_persists_one_transfer(self):
+        path, link = self.custody(collected=False)
+        body = link | {"authorized": True}
+        pair = self.race(
+            (self.r, uuid4(), body, path + "/collect"), (self.r, uuid4(), body, path + "/collect")
+        )
+        self.assert_conflict(pair, 200, "INVALID_STATE")
+        self.assertEqual(Quest.objects.get().status, "COLLECTED")
+        self.assertIsNotNone(Assignment.objects.get().collected_at)
+        self.assertEqual(location_summaries()[0]["openSlots"], 0)
+        self.notify.assert_called_once()
+
+    def test_identical_issuance_returns_plaintext_once(self):
+        path, _ = self.custody()
+        request = (self.a, uuid4(), {}, path + "/code")
+        success, conflict = self.race(request, request)
+        self.assert_conflict((success, conflict), 200, "CODE_ALREADY_ISSUED")
+        self.assertTrue(success.json()["data"]["code"] not in str(conflict.json()["error"]))
+        self.assertEqual(Handover.objects.count(), 1)
+        self.notify.assert_not_called()
+
+    def test_independent_issuance_keys_enforce_one_cooldown(self):
+        path, _ = self.custody()
+        winner, limited = self.race(
+            (self.a, uuid4(), {}, path + "/code"), (self.a, uuid4(), {}, path + "/code")
+        )
+        self.assertEqual((winner.status_code, limited.status_code), (200, 429))
+        self.assertEqual(limited.json()["error"]["code"], "LIMITED")
+        self.assertEqual(Handover.objects.count(), 1)
+        self.assertEqual(Event.objects.count(), 1)
+        self.assertEqual(Replay.objects.count(), 1)
+
+    def test_distinct_verification_keys_cannot_complete_twice(self):
+        path, body = self.issued()
+        first, second = self.race(
+            (self.r, uuid4(), body, path + "/verify"), (self.r, uuid4(), body, path + "/verify")
+        )
+        self.assertEqual((first.status_code, second.status_code), (200, 409))
+        self.assertEqual(second.json()["error"]["code"], "INVALID_STATE")
+        self.assert_completed_once()
+
+    def test_identical_successful_verifications_complete_once(self):
+        path, body = self.issued()
+        request = (self.r, uuid4(), body, path + "/verify")
+        first, second = self.race(request, request)
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(first.json()["data"], second.json()["data"])
+        self.assert_completed_once()
+
+    def test_concurrent_wrong_retries_pay_once(self):
+        path, body = self.issued()
+        body["code"] = incorrect(body["code"])
+        request = (self.r, uuid4(), body, path + "/verify")
+        for response in self.race(request, request):
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["error"]["code"], "CODE_INVALID")
+        self.assertEqual(Handover.objects.get().failed_count, 1)
+        self.assertEqual(Event.objects.filter(action="VERIFY_FAILED").count(), 1)
+        self.assertEqual(Replay.objects.filter(scope="verify").count(), 1)
+        self.notify.assert_not_called()
+
+    def test_fifth_error_and_valid_verification_serialize(self):
+        path, body = self.issued()
+        Handover.objects.update(failed_count=4)
+        wrong = body | {"code": incorrect(body["code"])}
+        first, second = self.race(
+            (self.r, uuid4(), wrong, path + "/verify"), (self.r, uuid4(), body, path + "/verify")
+        )
+        if first.status_code == 200:
+            self.assertEqual(second.status_code, 409)
+            self.assertEqual(second.json()["error"]["code"], "INVALID_STATE")
+            self.assert_completed_once()
+        else:
+            self.assertEqual((first.status_code, second.status_code), (429, 429))
+            self.assertEqual(Handover.objects.get().failed_count, 5)
+            self.assertIsNotNone(Handover.objects.get().blocked_until)
+            self.assertEqual(Quest.objects.get().status, "COLLECTED")
+            self.assertIsNone(Assignment.objects.get().completed_at)
+            self.notify.assert_not_called()
+
+    def test_reissue_versus_verify_has_one_winner_under_run_lock(self):
+        path, body = self.issued()
+        generation = Handover.objects.get().generation
+        with patch("core.custody.timezone.now", return_value=now() + timedelta(seconds=31)):
+            success, rejected = self.race(
+                (self.a, uuid4(), {}, path + "/code"),
+                (self.r, uuid4(), body, path + "/verify"), at_run=True,
+            )
+        self.assertEqual((success.status_code, rejected.status_code), (200, 409))
+        if "code" in success.json()["data"]:
+            self.assertEqual(rejected.json()["error"]["code"], "CODE_INVALID")
+            self.assertNotEqual(Handover.objects.get().generation, generation)
+            self.assertEqual(Handover.objects.get().failed_count, 1)
+            self.assertIsNone(Assignment.objects.get().completed_at)
+            self.assertEqual(Quest.objects.get().status, "COLLECTED")
+            self.notify.assert_not_called()
+        else:
+            self.assertEqual(rejected.json()["error"]["code"], "INVALID_STATE")
+            self.assertEqual(Handover.objects.get().generation, generation)
+            self.assert_completed_once()
+
+    def test_verification_rechecks_hold_after_waiting_for_quest(self):
+        path, body = self.issued()
+        client = student_client(self.r)
+        waiting = ThreadEvent()
+
+        def intercept(execute, sql, params, many, context):
+            if 'FROM "core_quest"' in sql and 'FOR UPDATE' in sql:
+                waiting.set()
+            return execute(sql, params, many, context)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                quest = Quest.objects.select_for_update().get()
+                future = pool.submit(worker, client, uuid4(), body, path + "/verify", intercept)
+                self.assertTrue(waiting.wait(10))
+                Quest.objects.filter(pk=quest.pk).update(on_hold=True)
+            response = future.result(timeout=15)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "ON_HOLD")
+        self.assertFalse(Handover.objects.get().digest)
+        self.assertEqual(Quest.objects.get().status, "COLLECTED")
+        self.assertIsNone(Assignment.objects.get().completed_at)
+        self.assertFalse(Replay.objects.filter(scope="verify").exists())
+        self.notify.assert_not_called()

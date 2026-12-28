@@ -51,6 +51,8 @@ def exception_handler(exc, context):
         body = error_body("CSRF", "Refresh the session and try again.")
     elif isinstance(exc, exceptions.Throttled):
         body = error_body("LIMITED", "Too many attempts. Try again later.")
+        if exc.wait == 0:  # Replaying a recorded denial after its block elapsed.
+            response["Retry-After"] = "0"
     elif isinstance(exc, (Http404, exceptions.NotFound)):
         body = error_body("NOT_FOUND", "Resource not found.")
     elif response.status_code == 401:

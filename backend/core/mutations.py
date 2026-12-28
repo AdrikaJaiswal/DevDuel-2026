@@ -18,6 +18,7 @@ from django.db.models.functions import Now
 from django.http import Http404
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
+from django.views.decorators.debug import sensitive_variables
 from rest_framework.exceptions import APIException, NotAuthenticated, NotFound, Throttled
 from rest_framework.renderers import JSONRenderer
 from rest_framework.request import Request
@@ -27,14 +28,16 @@ from rest_framework.views import APIView
 from .access import LinkChanged, _writing_as, chat_assignment, owned_notice
 from .api import ApiError, ok, unavailable
 from .authentication import StudentSessionAuthentication, is_student
-from .models import Replay
+from .custody import FailedCheck, IssuedCode
+from .models import Assignment, Replay
 from .serializers import StrictInputSerializer
 from .services import limit_attempt
+from .workflow_serializers import Issuance
 
 RETENTION = timedelta(hours=24)
 CHAT_PERIOD = timedelta(minutes=1)
 CHAT_LIMIT = 20
-ACTIONS = {"ask", "ping", "add"}
+ACTIONS = {"ask", "ping", "add", "collect", "code", "verify"}
 CONFLICTS = {
     "one_live_run": ("RUN_EXISTS", "You already have a live run."),
     "one_live_quest": ("DUPLICATE", "You already have a live request."),
@@ -51,6 +54,7 @@ class _Intent:
     status: int
 
 
+@sensitive_variables()
 def _intent(request: Request, scope: str, status: int) -> _Intent:
     value = request.headers.get("Idempotency-Key", "")
     try:
@@ -68,7 +72,11 @@ def _intent(request: Request, scope: str, status: int) -> _Intent:
         body = json.dumps(request.data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (ValueError, RecursionError):
         raise ApiError("INVALID", "Invalid JSON body.", 400) from None
-    digest = salted_hmac("pingo.replay.v1", body, algorithm="sha256").hexdigest()
+    # Never leave a bare hash or even a cross-intent equality oracle for short codes.
+    salt = "pingo.replay.v1"
+    if scope == "verify":
+        salt = f"pingo.replay.verify.v1.{request.user.pk}.{key}.{request.path_info}"
+    digest = salted_hmac(salt, body, algorithm="sha256").hexdigest()
     return _Intent(key, digest, scope, status)
 
 
@@ -108,6 +116,7 @@ def _limit_chat(actor: User) -> None:
         raise Throttled(wait=ceil((cutoff + CHAT_PERIOD - now).total_seconds()))
 
 
+@sensitive_variables("data")
 def _authorize(
     view: APIView, scope: str, actor: User, data: dict, kwargs: dict, resource_id: UUID | None
 ) -> Model:
@@ -143,6 +152,7 @@ def _present(
 
 
 @transaction.atomic(durable=True)
+@sensitive_variables()
 def _attempt(
     view: APIView, handler: Callable, request: Request, kwargs: dict, intent: _Intent
 ) -> Response | APIException:
@@ -207,27 +217,45 @@ def _conflict(exc: IntegrityError) -> ApiError:
     return ApiError(*conflict, status=409)
 
 
+@sensitive_variables()
 def _apply(
     view: APIView, handler: Callable, request: Request, kwargs: dict, intent: _Intent,
     data: dict, access: Model, record: Replay, replaying: bool,
-) -> Response:
+) -> Response | APIException:
     actor = request.user
     if replaying:
+        if intent.scope == "code":
+            raise ApiError("CODE_ALREADY_ISSUED", "The code was already issued.", 409)
+        if intent.scope == "verify" and record.status != 200:
+            return FailedCheck(record.status, record.retry_until).error()
         result = _present(view, actor, access, record.resource_id, record.status)
         # Accidental writes or on_commit hooks in a reader cannot escape.
         transaction.set_rollback(True)
         return result
     if intent.scope == "chat":
         _limit_chat(actor)
-    resource_id = handler(view, request, data=data, access=access, **kwargs)
-    if not isinstance(resource_id, UUID):
-        raise unavailable()
-    if intent.scope == "notice.read" and resource_id != access.pk:
-        raise unavailable()
-    result = _present(view, actor, access, resource_id, intent.status)
+    outcome = handler(view, request, data=data, access=access, **kwargs)
+    record.status, record.retry_until = intent.status, None
+    if intent.scope == "code":
+        if not isinstance(access, Assignment) or not isinstance(outcome, IssuedCode):
+            raise unavailable()
+        resource_id = access.quest_id
+        # This is the only plaintext response path. It is unreachable on replay.
+        result = ok(Issuance(outcome).data)
+    elif intent.scope == "verify" and isinstance(outcome, FailedCheck):
+        resource_id = access.quest_id
+        record.status, record.retry_until = outcome.status, outcome.retry_until
+        # Raising inside the savepoint would discard both the failure and its key.
+        result = outcome.error()
+    else:
+        resource_id = outcome
+        if not isinstance(resource_id, UUID):
+            raise unavailable()
+        if intent.scope == "notice.read" and resource_id != access.pk:
+            raise unavailable()
+        result = _present(view, actor, access, resource_id, intent.status)
     record.scope = intent.scope
     record.fingerprint = intent.digest
-    record.status = intent.status
     record.resource_id = resource_id
     record.created_at = timezone.now()
     record.expires_at = record.created_at + RETENTION
@@ -246,7 +274,9 @@ def execute(
         raise NotAuthenticated()
     if not is_student(request.user):
         raise NotAuthenticated()
-    if status not in (200, 201) or not callable(getattr(view, "mutation_data", None)):
+    if scope in {"collect", "code", "verify"} and status != 200:
+        raise unavailable()
+    if status not in (200, 201) or (scope != "code" and not callable(getattr(view, "mutation_data", None))):
         raise unavailable()
     serializer = getattr(view, "serializer_class", None)
     if not isinstance(serializer, type) or not issubclass(serializer, StrictInputSerializer):

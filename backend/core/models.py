@@ -1,4 +1,5 @@
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
@@ -182,6 +183,41 @@ class Assignment(models.Model):
         ]
 
 
+class Handover(PublicRecord):
+    """One replaceable generation per assignment. Invalidating it keeps the attempt budget."""
+
+    assignment = models.OneToOneField(Assignment, on_delete=models.PROTECT, related_name="handover")
+    generation = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
+    digest = models.CharField(max_length=64, editable=False)
+    issued_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    failed_count = models.PositiveSmallIntegerField(default=0)
+    blocked_until = models.DateTimeField(null=True, blank=True)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(expires_at=F("issued_at") + timedelta(minutes=5)),
+                name="handover_lifetime",
+            ),
+            models.CheckConstraint(
+                condition=Q(failed_count__lt=5, blocked_until__isnull=True)
+                | Q(failed_count=5, blocked_until__isnull=False),
+                name="handover_attempt_window",
+            ),
+            models.CheckConstraint(
+                condition=Q(digest="") | Q(digest__regex=r"^[0-9a-f]{64}$"),
+                name="handover_digest_format",
+            ),
+            models.CheckConstraint(
+                condition=Q(used_at__isnull=True)
+                | Q(digest="", used_at__gte=F("issued_at"), used_at__lt=F("expires_at")),
+                name="handover_consumed",
+            ),
+        ]
+
+
 class LoginWindow(models.Model):
     """Rolling login, Ask and Ping windows shared across workers. Keys are scoped digests."""
 
@@ -200,6 +236,7 @@ class Replay(PublicRecord):
     scope = models.CharField(max_length=32)
     status = models.PositiveSmallIntegerField(null=True)
     resource_id = models.UUIDField(null=True)
+    retry_until = models.DateTimeField(null=True)
     expires_at = models.DateTimeField(db_index=True)
 
     class Meta:
@@ -211,8 +248,15 @@ class Replay(PublicRecord):
                 condition=(
                     Q(status__isnull=True, resource_id__isnull=True)
                     | Q(status__isnull=False, status__in=[200, 201], resource_id__isnull=False)
+                    | Q(scope="verify", status__isnull=False, status__in=[409, 410, 429],
+                        resource_id__isnull=False)
                 ),
                 name="replay_outcome_pair",
+            ),
+            models.CheckConstraint(
+                condition=Q(status=429, status__isnull=False, retry_until__isnull=False)
+                | (~Q(status=429) & Q(retry_until__isnull=True)),
+                name="replay_throttle_deadline",
             ),
             models.CheckConstraint(
                 condition=Q(expires_at__gt=F("created_at")), name="replay_expiry"

@@ -14,6 +14,9 @@ urlpatterns = [
     path("quests", workflow.AskView.as_view(), name="ask"),
     path("quests/mine", workflow.MyQuestsView.as_view(), name="my-quests"),
     path("quests/<uuid:q>/accept", workflow.AddView.as_view(), name="accept"),
+    path("quests/<uuid:q>/collect", workflow.CollectView.as_view(), name="collect"),
+    path("quests/<uuid:q>/code", workflow.CodeView.as_view(), name="code"),
+    path("quests/<uuid:q>/verify", workflow.VerifyView.as_view(), name="verify"),
     path("quests/<uuid:q>", workflow.QuestDetailView.as_view(), name="quest-detail"),
     path("locations", views.LocationsView.as_view(), name="locations"),
 ]

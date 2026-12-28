@@ -3,12 +3,12 @@
 from uuid import UUID
 
 from django.contrib.auth.models import User
-from django.db.models import Case, Exists, F, OuterRef, Q, QuerySet, Subquery, When
+from django.db.models import Case, Exists, OuterRef, Q, QuerySet, Subquery, When
 from django.db.models.functions import Now
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
-from .access import owned_run
+from .access import linked_assignments, owned_run
 from .api import ApiError
 from .expiry import reconcile_due
 from .models import LIVE_RUNS, Assignment, Location, Quest, QuestStatus, Run, RunStatus, Skip
@@ -17,13 +17,7 @@ from .workflow_serializers import QuestOutput, RunOutput
 
 
 def quests() -> QuerySet[Quest]:
-    current = Assignment.objects.filter(
-        Q(quest__status=QuestStatus.ACCEPTED, collected_at=None, completed_at=None)
-        | Q(quest__status=QuestStatus.COLLECTED, collected_at__isnull=False, completed_at=None)
-        | Q(quest__status=QuestStatus.COMPLETED, completed_at__isnull=False),
-        quest_id=OuterRef("pk"), run_id=OuterRef("run_id"), released_at=None,
-        run__location_id=OuterRef("location_id"),
-    ).exclude(run__runner_id=F("quest__requester_id")).order_by("-accepted_at", "-pk")
+    current = linked_assignments().filter(quest_id=OuterRef("pk")).order_by("-accepted_at", "-pk")
     return Quest.objects.select_related("requester__profile", "run__runner__profile").annotate(
         current_assignment=Subquery(current.values("pk")[:1])
     )

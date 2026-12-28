@@ -16,14 +16,18 @@ def record(
     *, actor_id: int | None, action: str, new_status: str, old_status: str = "",
     quest_id: UUID | None = None, run_id: UUID | None = None, request_id: UUID,
     recipient_id: int | None = None, kind: str = "", reason: str = "",
+    notify_actor: bool = False,
 ) -> Event:
     if not transaction.get_connection().in_atomic_block:
         raise unavailable()
-    if recipient_id is not None:
+    recipients = (recipient_id, actor_id) if notify_actor else (recipient_id,)
+    for recipient in recipients:
+        if recipient is None:
+            continue
         from comms.services import notify
 
         try:
-            notify(recipient_id=recipient_id, kind=kind, quest_id=quest_id)
+            notify(recipient_id=recipient, kind=kind, quest_id=quest_id)
         except NotImplementedError as exc:
             # Only the exact Phase 1 sentinel is expected before comms is merged.
             # Never absorb exceptions from an installed Notice implementation.

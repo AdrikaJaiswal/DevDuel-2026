@@ -155,6 +155,16 @@ def owned_notice(*, user: User, notices: QuerySet, notice_id: UUID | str) -> Mod
     return _one(rows.select_for_update(of=("self",)))
 
 
+def linked_assignments() -> QuerySet[Assignment]:
+    """Exact current or completed linkage. Callers must also scope to a participant."""
+    return Assignment.objects.filter(
+        Q(quest__status=QuestStatus.ACCEPTED, collected_at=None, completed_at=None)
+        | Q(quest__status=QuestStatus.COLLECTED, collected_at__isnull=False, completed_at=None)
+        | Q(quest__status=QuestStatus.COMPLETED, completed_at__isnull=False),
+        quest__run_id=F("run_id"), quest__location_id=F("run__location_id"), released_at=None,
+    ).exclude(quest__requester_id=F("run__runner_id"))
+
+
 def chat_assignment(
     *, user: User, quest_id: UUID | str, assignment_id: UUID | str, for_write: bool = False
 ) -> Assignment:
