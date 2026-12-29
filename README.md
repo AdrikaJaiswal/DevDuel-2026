@@ -605,8 +605,8 @@ Contributions grounded in the repository's commit and pull request history:
 | :--- | :--- | :--- |
 | **Karthikk Sabari** | `@karthikksabari` | Backend foundation, auth & PostgreSQL schema; transactional locking & idempotency; Ask/Ping/Add workflows & capacity enforcement; HMAC handover custody; lifecycle/expiry/cancellation; dispute reporting & audited admin resolution; security hardening, CI (`backend.yml`), single-origin integration & Render blueprint; documentation consolidation |
 | **Jia Handa** | `@JiaHanda` | Communications app (`backend/comms`): assignment-scoped messaging, cursor pagination, persistent notifications inbox, unsafe text filtering, core interface integration, and HTTP/DB lifecycle QA suites |
-| **Adrika Jaiswal** | `@AdrikaJaiswal` | Contract-oriented React + TypeScript frontend baseline (`frontend/src/`), API client, session/location/polling state, screens, responsive layout, and frontend test suite |
-| **Akshit Jain** | `@AkshitJain2007` | Original retro arcade frontend design & pixel-art SVG assets (`frontend/src/assets/`), initial frontend implementation, and Pingr quest persistence work |
+| **Adrika Jaiswal** | `@AdrikaJaiswal` | Original retro arcade frontend design, contract-oriented React + TypeScript frontend baseline (`frontend/src/`), API client, session/location/polling state, and frontend test suite |
+| **Akshit Jain** | `@AkshitJain2007` |  Pixel-art SVG assets (`frontend/src/assets/`), initial frontend implementation, screens, responsive layout, and Pingr quest persistence work |
 
 ---
 
