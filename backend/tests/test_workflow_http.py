@@ -1,18 +1,21 @@
 """Real loopback requests with separate cookies, CSRF rotation and disposable data."""
 
 import secrets
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.test import LiveServerTestCase, override_settings
 
-from core.models import Assignment, Event, Location, Profile, Quest
+from comms.models import Message, Notice
+from core.models import Assignment, Event, Handover, Location, Profile, Quest, Replay, Run
 from . import smoke_http
 from .test_workflows import ask_body, ping_body
 
 
-@override_settings(DEBUG=True)  # Exercise the development-only comms placeholder.
+@override_settings(DEBUG=False)
 class StudentHTTPCase(LiveServerTestCase):
     host = "127.0.0.1"
 
@@ -30,6 +33,84 @@ class StudentHTTPCase(LiveServerTestCase):
 
 @override_settings(DEMO_MODE=True)
 class WorkflowHTTP(StudentHTTPCase):
+    def test_last_slot_through_private_chat_handover_and_history(self):
+        self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
+        gate = Location.objects.create(name="Integration Gate")
+        runner, first, second = [self.login(name) for name in ("runner_1", "requester_1", "requester_2")]
+        run = runner.api("runs", ping_body(gate, capacity=1), 201, key=uuid4())
+        start = Barrier(2, timeout=10)
+
+        def reserve(browser, label):
+            payload = ask_body(gate, runId=run["id"], parcelRef=label)
+            start.wait()
+            return browser.api("quests", payload, (201, 409), key=uuid4())
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(reserve, browser, label)
+                    for browser, label in ((first, "PKG-FIRST"), (second, "PKG-NEXT"))]
+            results = [job.result(timeout=20) for job in jobs]
+        self.assertEqual(results.count("FULL"), 1)
+        loser = results.index("FULL")
+        outside, winner = (first, second)[loser], (first, second)[1 - loser]
+        held = results[1 - loser]
+        self.assertEqual(held["status"], "HELD")
+        self.assertEqual(str(Quest.objects.get().pk), held["id"])
+        self.assertEqual(outside.api("locations")[0]["openSlots"], 0)
+        self.assertEqual(outside.api("quests/mine?as=requester"), [])
+        self.assertEqual(runner.api(f"runs/{run['id']}/candidates"), [held])
+
+        path = f"quests/{held['id']}"
+        accepted = runner.api(path + "/accept", {"runId": run["id"], "expectedStatus": "HELD"}, key=uuid4())
+        self.assertEqual(accepted["status"], "ACCEPTED")
+        self.assertEqual(Notice.objects.count(), 2)
+        link = {"assignmentId": accepted["assignmentId"]}
+        thread = path + "/messages"
+        page = thread + "?assignmentId=" + accepted["assignmentId"]
+        body = link | {"body": "I am by the desk"}
+        key = uuid4()
+        sent = winner.api(thread, body, 201, key=key)
+        self.assertEqual(winner.api(thread, body, 201, key=key), sent)
+        reply = runner.api(thread, link | {"body": "On my way"}, 201, key=uuid4())
+        self.assertEqual((sent["sender"], reply["sender"]), (held["requester"], run["runner"]))
+        for participant in (winner, runner):
+            self.assertEqual(participant.api(page), {"items": [reply, sent], "next": None})
+        self.assertEqual(outside.api(page, expected=404), "NOT_FOUND")
+        self.assertEqual(outside.api(thread, body, 404, key=uuid4()), "NOT_FOUND")
+
+        locked = runner.api(f"runs/{run['id']}/lock", {}, key=uuid4())
+        self.assertEqual(locked["status"], "LOCKED")
+        collected = runner.api(path + "/collect", link | {"authorized": True}, key=uuid4())
+        self.assertEqual(collected["status"], "COLLECTED")
+        self.assertEqual(winner.api(page)["items"], [reply, sent])
+        issued = winner.api(path + "/code", {}, key=uuid4())
+        check = link | {"code": issued["code"]}
+        verification = uuid4()
+        completed = runner.api(path + "/verify", check, key=verification)
+        self.assertEqual(completed["status"], "COMPLETED")
+        self.assertEqual(runner.api(path + "/verify", check, key=verification), completed)
+        self.assertEqual(winner.api(thread, body, 404, key=key), "NOT_FOUND")
+        for browser, role, kinds in (
+            (runner, "runner", ["COMPLETED", "MESSAGE", "HELD"]),
+            (winner, "requester", ["COMPLETED", "COLLECTED", "MESSAGE", "ACCEPTED"]),
+        ):
+            self.assertEqual(browser.api(page, expected=404), "NOT_FOUND")
+            self.assertEqual(browser.api(thread, body, 404, key=uuid4()), "NOT_FOUND")
+            self.assertEqual(browser.api("quests/mine?as=" + role), [completed])
+            inbox = browser.api("notifications")["items"]
+            self.assertEqual([item["kind"] for item in inbox], kinds)
+            for item in inbox:
+                self.assertEqual(set(item), {"id", "questId", "kind", "createdAt", "read"})
+                self.assertEqual(item["questId"], held["id"])
+        self.assertEqual(outside.api("notifications"), {"items": [], "next": None})
+        self.assertEqual(runner.api("runs/mine")[0]["status"], "CLOSED")
+        self.assertEqual(Run.objects.get().status, "CLOSED")
+        self.assertIsNotNone(Assignment.objects.get().completed_at)
+        self.assertIsNotNone(Handover.objects.get().used_at)
+        self.assertEqual(Event.objects.filter(action="VERIFY").count(), 1)
+        self.assertEqual(Replay.objects.filter(scope="verify").count(), 1)
+        self.assertEqual(Message.objects.count(), 2)
+        self.assertEqual(Notice.objects.count(), 7)
+
     def test_open_and_reserved_pickups(self):
         self.enterContext(patch.object(smoke_http, "BASE", self.live_server_url + "/api/v1/"))
         gate = Location.objects.create(name="Test Gate")

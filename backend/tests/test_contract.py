@@ -10,10 +10,9 @@ from jsonschema import Draft4Validator
 from .support import API, FoundationCase
 
 CONTRACT = (Path(__file__).resolve().parents[1] / "CONTRACT.md").read_text()
-CORE = {
+OPERATIONS = {
     (method.lower(), path): "201" if creation else "200"
     for method, path, creation in re.findall(r"^\|(GET|POST) (/[^ |]+)( \+)?\|", CONTRACT, re.M)
-    if "/messages" not in path and "/notifications" not in path
 }
 
 
@@ -37,17 +36,16 @@ class ContractTests(FoundationCase):
         super().setUpTestData()
         cls.schema = SchemaGenerator().get_schema(public=True)
 
-    def test_core_operations_headers_status_and_examples(self):
+    def test_operations_headers_status_and_examples(self):
         operations = {
             (method, path.removeprefix("/api/v1")): operation
             for path, methods in self.schema["paths"].items()
             for method, operation in methods.items()
-            if "/messages" not in path and "/notifications" not in path
         }
-        self.assertEqual(len(CORE), 21)
-        self.assertEqual(set(operations), set(CORE))
+        self.assertEqual(len(OPERATIONS), 25)
+        self.assertEqual(set(operations), set(OPERATIONS))
         components = strict_shapes(self.schema["components"])
-        for (method, path), success in CORE.items():
+        for (method, path), success in OPERATIONS.items():
             with self.subTest(method=method, path=path):
                 operation = operations[method, path]
                 protected = path != "/health" and not path.startswith("/auth/")
@@ -92,7 +90,8 @@ class ContractTests(FoundationCase):
     def test_public_fields_required_nullable_and_typed(self):
         shapes = self.schema["components"]["schemas"]
         names = {"User": "PublicUser", "Session": "Session", "Location": "Location",
-                 "Run": "RunOutput", "Quest": "QuestOutput", "Detail": "QuestDetail"}
+                 "Run": "RunOutput", "Quest": "QuestOutput", "Detail": "QuestDetail",
+                 "Message": "MessageOutput", "Notice": "NoticeOutput"}
         for name, component in names.items():
             fields = re.search(rf"^{name} = {{(.+)}}$", CONTRACT, re.M)[1].split(",")
             expected = {field.split(":")[0] for field in fields}
@@ -109,12 +108,43 @@ class ContractTests(FoundationCase):
         for name in ("QuestListResponse", "RunListResponse", "LocationsResponse"):
             self.assertEqual(shapes[name]["properties"]["data"]["maxItems"], 100)
 
+    def test_comms_queries_pages_and_mutation_inputs(self):
+        paths = self.schema["paths"]
+        shapes = self.schema["components"]["schemas"]
+        thread = API + "quests/{q}/messages"
+        for path, name in ((thread, "Message"), (API + "notifications", "Notice")):
+            get = paths[path]["get"]
+            query = {p["name"]: p.get("required", False) for p in get["parameters"] if p["in"] == "query"}
+            expected = {"before": False}
+            if path == thread:
+                expected["assignmentId"] = True
+            self.assertEqual(query, expected)
+            page = shapes[name + "Page"]
+            self.assertEqual(set(page["required"]), {"items", "next"})
+            props = page["properties"]
+            self.assertEqual(set(props), {"items", "next"})
+            self.assertEqual(props["next"]["type"], "string")
+            self.assertTrue(props["next"]["nullable"])
+            self.assertEqual(props["items"]["type"], "array")
+            self.assertEqual(props["items"]["items"]["$ref"], f"#/components/schemas/{name}Output")
+        kinds = re.search(r"^Notice = .*kind:([^,]+)", CONTRACT, re.M)[1].split("|")
+        kind_ref = shapes["NoticeOutput"]["properties"]["kind"]["$ref"]
+        self.assertCountEqual(shapes[kind_ref.split("/")[-1]]["enum"], kinds)
+        self.assertEqual(set(shapes["SendInput"]["required"]), {"assignmentId", "body"})
+        self.assertEqual(shapes["SendInput"]["properties"]["assignmentId"]["format"], "uuid")
+        self.assertEqual(shapes["SendInput"]["properties"]["body"]["maxLength"], 300)
+        self.assertIn("429", paths[thread]["post"]["responses"])
+        read = paths[API + "notifications/{n}/read"]["post"]
+        body = read["requestBody"]["content"]["application/json"]["schema"]
+        self.assertFalse(body.get("properties"))
+        self.assertFalse(body["additionalProperties"])
+
     def test_all_protected_routes_require_student_and_post_csrf_before_lookup(self):
         token = self.bootstrap()
-        for method, path in CORE:
+        for method, path in OPERATIONS:
             if path.startswith("/auth/") or path == "/health":
                 continue
-            url = API.rstrip("/") + path.format(q=uuid4(), r=uuid4())
+            url = API.rstrip("/") + path.format(q=uuid4(), r=uuid4(), n=uuid4())
             with self.subTest(method=method, path=path):
                 if method == "get":
                     self.envelope(self.client.get(url), 401, "LOGIN_REQUIRED")

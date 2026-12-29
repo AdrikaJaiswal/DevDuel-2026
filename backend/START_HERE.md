@@ -1,13 +1,13 @@
 # PINGO backend entry point
 
-Read [AGENTS.md](../AGENTS.md) and [CURRENT_STATE.md](CURRENT_STATE.md) first. Inspect the working tree before editing. The 21 core operations are implemented locally. The two message and two notification operations remain with comms. Deployment is pending.
+Read [AGENTS.md](../AGENTS.md) and [CURRENT_STATE.md](CURRENT_STATE.md) first. Inspect the working tree before editing. All 25 operations are integrated locally, including assignment chat and private notifications from PR #7. Deployment is pending.
 
 - **Frontend** — Follow [setup](CURRENT_STATE.md#setup-and-startup) with a dedicated local database. Use the [same-origin proxy and pickup example](CURRENT_STATE.md#frontend-integration) in separate browser profiles. The repeatable seed creates students and locations only. For a scenario that leaves development rows untouched, run `.venv/bin/python manage.py test tests.test_workflow_http tests.test_report_http` in `backend/` against disposable PostgreSQL.
-- **Karthikk** — Review the teammate’s Notice migration and transactional insert first. Follow [the integration sequence](TEAMMATE_HANDOFF.md#pickup-integration) and [release checks](DEPLOYMENT.md). Keep the two [contract](CONTRACT.md) copies identical.
+- **Karthikk** — Rehearse the [integrated flow](CURRENT_STATE.md#chat-and-inbox) with the frontend team. Check real notification persistence and the [release requirements](DEPLOYMENT.md) in each target environment.
 
 ## Teammate → coding assistant
 
-Read AGENTS.md and Bible §7. Only edit backend/comms, backend/qa and backend/docs/demo.md. Confirm the shared foundation exists. If absent, prepare synthetic fixtures and manual test scripts only. Build messages, notices, pagination and read acknowledgements per CONTRACT.md. Use shared helpers. Write tests for outsider, reassignment, blocked chat, repeated send and private notices. Do not edit core, settings, URL root, dependencies or contracts. Report missing interfaces to Karthikk. Include commands and actual test results in PR.
+Read AGENTS.md and Bible §7. Maintain backend/comms, backend/qa and backend/docs/demo.md. Keep the [integrated interfaces](TEAMMATE_HANDOFF.md) compatible. Use `manage.py test comms qa.test_comms_http` for focused coverage. Report integration issues to Karthikk.
 
 ## Antigravity or Gemini → independent reviewer
 
