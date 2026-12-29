@@ -36,12 +36,13 @@ class Browser:
         except HTTPError as error:
             response = error
         with response:
-            if response.status != expected:
+            allowed = expected if isinstance(expected, tuple) else (expected,)
+            if response.status not in allowed:
                 raise RuntimeError(f"{path} returned HTTP {response.status}, expected {expected}")
             assert response.headers["Cache-Control"] == "no-store"
             result = json.load(response)
         assert result["serverTime"].endswith("Z")
-        if expected >= 400:
+        if response.status >= 400:
             return result["error"]["code"]
         data = result["data"]
         if path.startswith("auth/"):

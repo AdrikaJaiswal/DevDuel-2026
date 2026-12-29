@@ -12,7 +12,8 @@ from django.db import connection, transaction
 from django.test import TransactionTestCase, override_settings
 from django.utils.timezone import now
 
-from core.models import Assignment, Event, Handover, Location, LoginWindow, Profile, Quest, Replay, Run
+from comms.models import Message, Notice
+from core.models import Assignment, Event, Handover, Location, LoginWindow, Profile, Quest, Replay, Report, Run
 from core.services import location_summaries
 from .test_custody import incorrect
 from .test_mutation_races import worker
@@ -22,8 +23,11 @@ from .test_workflows import ASK, PING, accept_body, accept_url, ask_body, ping_b
 
 @override_settings(DEMO_MODE=True)
 class WorkflowRaceCase(TransactionTestCase):
+    real_notices = False
+
     def setUp(self):
-        self.notify = self.enterContext(patch("comms.services.notify"))
+        if not self.real_notices:
+            self.notify = self.enterContext(patch("comms.services.notify"))
         self.gate = Location.objects.create(name="Gate")
         self.a, self.b, self.r, self.s = [
             User.objects.create_user(name)
@@ -90,6 +94,63 @@ class WorkflowRaceCase(TransactionTestCase):
         self.assertEqual(Replay.objects.count(), 1)
         self.assertEqual(Event.objects.count(), 1)
         return pair[0].json()["data"]
+
+
+class ChatLifecycleRaces(WorkflowRaceCase):
+    """Both requests discover a live assignment before either obtains its run lock."""
+
+    real_notices = True
+
+    def race_chat(self, path, link, sender, action, payload, status):
+        actor = self.a if sender == self.r else self.r
+        thread = path + "/messages"
+        body = link | {"body": "By the gate"}
+        key = uuid4()
+        client = student_client(sender)
+        chat, transition = self.parallel([
+            partial(worker, client, key, body, thread),
+            partial(worker, student_client(actor), uuid4(), payload, path + "/" + action),
+        ])
+        self.assertEqual(transition.status_code, status)
+        self.assertIn(chat.status_code, (201, 404))
+        if chat.status_code == 404:
+            self.assertEqual(chat.json()["error"]["code"], "NOT_FOUND")
+        else:
+            self.assertEqual(Message.objects.get().sender_id, sender.pk)
+            self.assertEqual(Notice.objects.get(kind="MESSAGE").recipient_id, actor.pk)
+        # A message that committed first must no longer be readable or replayable.
+        self.assertEqual(client.get(thread, link).status_code, 404)
+        self.assertEqual(send(client, key, body, thread).status_code, 404)
+        sent = int(chat.status_code == 201)
+        self.assertEqual(Message.objects.count(), sent)
+        self.assertEqual(Notice.objects.filter(kind="MESSAGE").count(), sent)
+        self.assertEqual(Replay.objects.filter(scope="chat").count(), sent)
+        self.assertFalse(Notice.objects.exclude(quest=Quest.objects.get()).exists())
+
+    def test_send_vs_cancellation(self):
+        path, link = self.custody(collected=False)
+        self.race_chat(path, link, self.r, "cancel", {}, 200)
+        self.assertTrue(Quest.objects.filter(status="CANCELLED", run=None).exists())
+        self.assertIsNotNone(Assignment.objects.get().released_at)
+        self.assertEqual(Notice.objects.get(kind="CANCELLED").recipient_id, self.r.pk)
+
+    def test_send_vs_dispute(self):
+        path, link = self.custody(collected=False)
+        self.race_chat(path, link, self.r, "report", {"reason": "UNSAFE"}, 201)
+        self.assertTrue(Quest.objects.filter(status="ACCEPTED", on_hold=True).exists())
+        self.assertEqual(Report.objects.get().assignment_id, Assignment.objects.get().pk)
+        self.assertEqual(Notice.objects.get(kind="REPORTED").recipient_id, self.r.pk)
+
+    def test_send_vs_completion(self):
+        path, link = self.custody()
+        issue = send(student_client(self.a), uuid4(), {}, path + "/code")
+        self.assertEqual(issue.status_code, 200)
+        check = link | {"code": issue.json()["data"]["code"]}
+        self.race_chat(path, link, self.a, "verify", check, 200)
+        self.assertEqual(Quest.objects.get().status, "COMPLETED")
+        self.assertIsNotNone(Assignment.objects.get().completed_at)
+        self.assertCountEqual(Notice.objects.filter(kind="COMPLETED").values_list("recipient_id", flat=True),
+                              [self.a.pk, self.r.pk])
 
 
 class WorkflowRaces(WorkflowRaceCase):

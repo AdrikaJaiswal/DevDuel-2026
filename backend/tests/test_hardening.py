@@ -12,6 +12,7 @@ from django.db import connection
 from django.test import override_settings
 from django.utils.timezone import now
 
+from comms.models import Notice
 from core.apps import check_notice_storage
 from core.models import Assignment, Event, Handover, LoginWindow, Quest, Replay, Run
 from core.staff import ReasonForm
@@ -143,38 +144,100 @@ class RequestBoundaryTests(WorkflowCase):
 
 
 class CommsBoundaryTests(FoundationCase):
+    pending = "Notice storage is pending the comms migration."
+
     def setUp(self):
         super().setUp()
         self.run = self.make_run()
         self.a = student_client(self.requester)
         self.body = ask_body(self.gate, runId=str(self.run.pk))
 
+    def use_placeholder(self):
+        # Simulate the old comms app only where core looks it up. Leave the
+        # process-wide Django registry and the real deployment check intact.
+        registry = self.enterContext(patch("core.apps.apps"))
+        registry.get_app_config.return_value.models = {}
+        self.enterContext(patch("core.transitions.apps", registry))
+        return self.enterContext(patch("comms.services.notify", side_effect=NotImplementedError(self.pending)))
+
     @override_settings(DEBUG=False)
     def test_hosted_demo_blocked_and_pending_notice_rolls_back(self):
+        notify = self.use_placeholder()
         self.assertEqual([issue.id for issue in check_notice_storage(None)], ["core.E001"])
         with self.settings(DEMO_MODE=False):
             self.assertEqual(check_notice_storage(None), [])
         response = send(self.a, uuid4(), self.body, ASK)
+        notify.assert_called_once()
         self.envelope(response, 503, "UNAVAILABLE")
         self.assertNotIn(b"Notice", response.content)
-        for model in (Quest, Replay, Event, LoginWindow):
+        for model in (Quest, Replay, Event, LoginWindow, Notice):
             self.assertFalse(model.objects.exists())
 
     @override_settings(DEBUG=True)
     def test_development_placeholder_is_explicit_and_retries_do_not_repeat_it(self):
+        notify = self.use_placeholder()
         key = uuid4()
         with self.assertLogs("core.transitions", level="WARNING") as messages:
             for _ in range(2):
                 self.envelope(send(self.a, key, self.body, ASK), 201)
+        notify.assert_called_once_with(recipient_id=self.runner.pk, kind="HELD", quest_id=Quest.objects.get().pk)
+        self.assertFalse(Notice.objects.exists())
         self.assertEqual(Event.objects.get().reason, "NOTICE_PENDING")
         self.assertEqual(len(messages.output), 1)
         self.assertNotIn(self.body["parcelRef"], messages.output[0])
 
     @override_settings(DEBUG=True)
     def test_unrecognized_storage_failure_is_never_treated_as_the_placeholder(self):
-        with patch("comms.services.notify", side_effect=NotImplementedError("unexpected")):
+        self.use_placeholder().side_effect = NotImplementedError("unexpected")
+        self.envelope(send(self.a, uuid4(), self.body, ASK), 503, "UNAVAILABLE")
+        self.assertFalse(Quest.objects.exists())
+
+    @override_settings(DEBUG=True)
+    def test_registered_storage_never_falls_back_even_for_the_old_sentinel(self):
+        with patch("comms.services.notify", side_effect=NotImplementedError(self.pending)):
             self.envelope(send(self.a, uuid4(), self.body, ASK), 503, "UNAVAILABLE")
         self.assertFalse(Quest.objects.exists())
+
+    def assert_real_notice_once(self):
+        key = uuid4()
+        with self.assertNoLogs("core.transitions", level="WARNING"):
+            first = self.envelope(send(self.a, key, self.body, ASK), 201)
+            self.assertEqual(self.envelope(send(self.a, key, self.body, ASK), 201), first)
+        notice = Notice.objects.get()
+        self.assertEqual((notice.recipient_id, notice.kind, str(notice.quest_id)),
+                         (self.runner.pk, "HELD", first["id"]))
+        self.assertIsNone(notice.read_at)
+        self.assertEqual(Event.objects.get().reason, "")
+        self.assertEqual(Replay.objects.get().resource_id, notice.quest_id)
+
+    @override_settings(DEBUG=True)
+    def test_development_uses_installed_storage_without_placeholder(self):
+        self.assert_real_notice_once()
+
+    @override_settings(DEBUG=False)
+    def test_hosted_notice_is_registered_and_persists_once_without_placeholder(self):
+        self.assertEqual(check_notice_storage(None), [])
+        self.assert_real_notice_once()
+
+    @override_settings(DEBUG=False)
+    def test_registered_model_with_missing_table_cannot_commit_a_reservation(self):
+        # Point the ORM at an absent relation without modifying the test schema.
+        # Inspect the HTTP result instead of re-raising the server's database error.
+        missing = "comms_notice_not_migrated"
+        self.assertNotIn(missing, connection.introspection.table_names())
+        key = uuid4()
+        with (
+            patch.object(Notice._meta, "db_table", missing),
+            patch.object(self.a, "raise_request_exception", False),
+        ):
+            self.assertEqual(check_notice_storage(None), [])  # Registration is independent of DDL.
+            response = send(self.a, key, self.body, ASK)
+        self.envelope(response, 503, "UNAVAILABLE")
+        self.assertNotIn(missing.encode(), response.content)
+        for model in (Quest, Replay, Event, LoginWindow, Notice):
+            self.assertFalse(model.objects.exists())
+        self.envelope(send(self.a, key, self.body, ASK), 201)
+        self.assertEqual(Notice.objects.get().quest_id, Quest.objects.get().pk)
 
 
 class QueryBudgetTests(WorkflowCase):

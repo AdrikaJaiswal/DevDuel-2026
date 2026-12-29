@@ -22,7 +22,7 @@
 
 `GET /locations` returns up to 100 newest enabled locations. Counts are global per location, including the caller's run. `openRuns` counts unexpired OPEN runs with capacity remaining. `openSlots` sums those free slots. A valid HELD quest consumes one until a deadline, ACCEPTED and COLLECTED consume one regardless of the quest deadline. The two-query read filters stale holds without writing or granting reservations. Workflow writes recompute under the run lock.
 
-Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. Comms persistence remains pending. No worker or external deployment has been started.
+Assignment chat reads require current, undisputed membership and exact matching identifiers. Completed and released assignments are invisible. Collected work survives run expiry. PR #7 persists assignment messages and recipient notices in PostgreSQL. No worker or external deployment has been started.
 
 ## Phase 2A • shared transactions
 
@@ -39,7 +39,7 @@ Assignment chat reads require current, undisputed membership and exact matching 
 - `ask` and `ping` each charge five attempts per account per rolling minute using separate keyed LoginWindow rows. Validated domain rejections count. Malformed submissions, replay hits and rolled back server failures consume no attempts. Add uses the shared replay guard without a creation quota.
 - Acquire the full ordered lock set with `include_linked=True`, including holds, accepted quests and active assignments. Check the discovered links again and lock the pickup location for new work. Reconcile against fresh server time. The nested action savepoint lets a 4xx preserve due transitions and attempt counts while discarding partial actions and new replay claims. A replay reader cannot commit writes. A released runner loses detail and acceptance replay access.
 - `core.expiry` handles request-time checks and `manage.py reconcile_expiry`. Equality is expired. Due holds and uncollected assignments release to PENDING or EXPIRED at the request cutoff. Frozen and collected work stays linked. Candidate previews exclude per-run skips.
-- Core writes an Event and calls the [notification hook](TEAMMATE_HANDOFF.md) inside the same transaction when a recipient exists. Only debug mode with the exact Phase 1 sentinel and no registered Notice model permits a warning and `NOTICE_PENDING` on the event when no explicit audit reason exists. This records the gap without queuing delivery. Storage errors roll back the mutation. Remove this temporary handling at comms integration.
+- Core writes an Event and calls the [notification hook](TEAMMATE_HANDOFF.md) inside the same transaction when a recipient exists. Only debug mode with the exact Phase 1 sentinel and no registered Notice model permits a warning and `NOTICE_PENDING` on the event when no explicit audit reason exists. This records the gap without queuing delivery. Storage errors roll back the mutation. With Notice registered, even the old sentinel fails closed. Only isolated negative tests simulate the placeholder.
 
 ## Phase 3A • custody and receipt confirmation
 

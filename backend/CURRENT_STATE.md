@@ -1,6 +1,6 @@
 # Pingo handoff • 29 December 2026
 
-**Phase 4 core hardening verified locally.** Integration owner Karthikk. Clean starting point `f128073` on `feature/pingo-core` after Phase 3C. No deployed URL yet. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 5 communications verified locally.** Integration owner Karthikk. Starting point `1faefd8` on `feature/pingo-core` after PR #7. Test and handoff updates remain unstaged. No deployed URL yet. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -27,6 +27,10 @@
 |`POST /api/v1/quests/{q}/code`|Requester only, 200 with code and expiresAt exactly once per issuance|
 |`POST /api/v1/quests/{q}/verify`|Assigned runner, 200 COMPLETED with chat closed|
 |`POST /api/v1/quests/{q}/report`|Participant only, 201 with a report UUID and OPEN status|
+|`GET /api/v1/quests/{q}/messages?assignmentId={uuid}`|Current participants, exact assignment, ACCEPTED or COLLECTED without a dispute|
+|`POST /api/v1/quests/{q}/messages`|201 with the sender's public identity. Inserts a MESSAGE notice for the other participant|
+|`GET /api/v1/notifications`|Recipient's own persisted notices|
+|`POST /api/v1/notifications/{n}/read`|Recipient only. Repeated acknowledgement preserves the first read time|
 
 [Swagger](http://127.0.0.1:8000/api/docs/) and [schema](http://127.0.0.1:8000/api/schema/) are debug-only. [Admin](http://127.0.0.1:8000/admin/) is staff-only. Domain forms are read-only. Explicit single-record actions are described below.
 
@@ -57,7 +61,7 @@ For subsequent starts from the repository root, run `backend/.venv/bin/python ba
 - `init_local.py` creates `.env` from [the example](.env.example) with fresh secrets and refuses to replace an existing file. Process environment takes priority. The local URL `postgresql:////tmp/pingo` uses the `/tmp` Unix socket, default port 5432 and the current OS user. Adjust `DATABASE_URL` privately before migrating on another machine. No SQLite fallback.
 - Four synthetic student usernames are `requester_1`, `requester_2`, `runner_1` and `runner_2`. Read the matching `DEMO_<UPPERCASE_USERNAME>_PASSWORD` in the private file using a local editor. Either role is available to each student. Never print or share the file. Seeding preserves existing passwords and disabled locations. Main Gate, North Parcel Desk and Hostel Pickup Point are seeded. No runs or quests are seeded.
 - No staff account was seeded. An authorized operator can run `.venv/bin/python manage.py createsuperuser` from `backend/` in a private interactive terminal. Choose a separate identity and unique password. Use a separate browser profile.
-- Native PostgreSQL 18.6 has 23 migrations applied through `core.0005_reports_and_staff_resolution`. This adds reports, staff permissions, recorded returns and account audit links. Comms has no migrations yet.
+- Native PostgreSQL 18.6 has 24 migrations applied through `core.0005_reports_and_staff_resolution` and `comms.0001_initial`. The local upgrade created only Message and Notice. Existing record IDs and counts were unchanged.
 
 ### Expiry scheduling
 
@@ -89,6 +93,10 @@ Use the accepted assignment UUID in `{"assignmentId":"<assignment>","authorized"
 
 A lost issuance response requires a fresh intent after the 30-second cooldown. A retry with the original key returns `CODE_ALREADY_ISSUED`. Use the same key for a transport retry of verification, a new key for a corrected entry. Respect `Retry-After`. See [DECISIONS.md](DECISIONS.md) for timers and replay behavior.
 
+### Chat and inbox
+
+Use the current `assignmentId` for both thread reads and sends. POST `{"assignmentId":"<assignment>","body":"Near the desk"}` to the messages route. Both lists return `{items, next}` with up to 30 newest first. Supply the opaque `before` cursor only to the same thread or inbox. Reverse messages for display and deduplicate by UUID. Stop chat when `canChat` is false or access is lost. POST `{}` to acknowledge a notice. Both writes require CSRF and a UUID idempotency key. Notices persist for polling. There is no push transport.
+
 ### Report and resolve a pickup
 
 Either current participant can POST `{"reason":"UNRESPONSIVE"}` to `/api/v1/quests/{q}/report` for ACCEPTED, COLLECTED or COMPLETED work. The other options are UNSAFE and WRONG_PARCEL. Use the usual CSRF and idempotency headers. The response data contains only `id` and `status` (OPEN). Refetch details on a hold. Disable actions when `onHold` is true and stop chat when `canChat` is false.
@@ -104,6 +112,14 @@ Use a separate staff session. Credentials and role grants are private operator s
 Dismissal rechecks deadlines. Cancellation needs explicit verification of non-collection. A manual return or delivery requires a non-sensitive evidence reference. Completed history can only be dismissed. See [resolution rules](DECISIONS.md#phase-3c--reports-and-staff-actions). Never include credentials, codes, private messages or personal details in staff notes.
 
 ## Checks executed locally
+
+**Phase 5** passed **33/33** focused tests and **265/265** on the full PostgreSQL `manage.py test` run (55.529 s). Both original failures reproduced because PR #7 registered Notice and replaced the placeholder. The tests now isolate the legacy fallback. No runtime or CI changes were required.
+
+The nine multi-user HTTP tests include a three-session race for one slot through Add, private chat, lock, collection, verification, closed history and inbox access. Independent PostgreSQL connections also raced sending against cancellation, dispute and completion. Real rows verified recipient isolation, one effect on replay and rollback on notice failure.
+
+`pip check`, Django checks, `showmigrations`, `migrate --check`, `makemigrations --check --dry-run`, strict OpenAPI and both frozen contract copies passed. Schema comparison matched 25 operations on 23 paths. The development upgrade and disposable clean installation both reached 24 migrations. The ordinary regression database and the separate production-style test database were removed.
+
+The local CI production step passed with 169 static manifest entries. Strict deployment checks also passed with temporary hosted student settings and HSTS preload. Missing registration still yields `core.E001`. A registered model targeting a missing table failed closed with 503 and no business writes. With the table present, a retried targeted Ask persisted one private HELD notice. Remote Actions after the repair, public TLS, deployment and scheduling remain unverified.
 
 **Phase 4** passed **238/238** PostgreSQL tests in 42.364 s, including 48 workflow, mutation, report and lifecycle races, one concurrent login test and four multi-user loopback HTTP tests. Recheck focused coverage with `manage.py test tests.test_hardening tests.test_contract`. The full run used `manage.py test --verbosity 2`. Django removed the test database. Development counts stayed at four profiles, three locations, seven attempt windows and no workflow rows.
 
@@ -146,4 +162,4 @@ From `backend/` with `.venv/bin/python` as the interpreter
 
 ## Next owner and limits
 
-Next apply the teammate's Notice migration in a disposable integration database. Verify the targeted Ask insert, replay and rollback using [the handoff](TEAMMATE_HANDOFF.md#pickup-integration). Then verify the four comms routes and rehearse the browser flow with the frontend team. Keep chat and notifications unavailable in the UI even when `canChat` signals eligibility. Staff provisioning, scheduling, backups and hosting remain operator work. See [DEPLOYMENT.md](DEPLOYMENT.md).
+Rehearse the [three-user flow](tests/test_workflow_http.py) with the frontend team through the same-origin proxy. Verify polling, cursor resets, lost access, read state and both histories in separate browser profiles. Staff provisioning, scheduling, backups and hosting remain operator work. See [DEPLOYMENT.md](DEPLOYMENT.md).

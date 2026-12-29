@@ -2,7 +2,7 @@
 
 The optional [Blueprint](../render.yaml) describes a backend-only Python web service on a free plan with automatic deploys off. It creates no database definition. Nothing has been provisioned. Confirm hosting access, region, resource limits, database lifetime and backups before use.
 
-**Hosted student access is blocked.** With `DEBUG=false` and `DEMO_MODE=true`, `python manage.py check --deploy` fails with `core.E001` until comms registers Notice. A write that hits the placeholder fails with 503 and rolls back. Keep student access disabled until the [real transactional hook and routes](TEAMMATE_HANDOFF.md#pickup-integration) are verified. A green health check proves database connectivity only.
+**Hosted student access checks.** PR #7 registers Notice and supplies transactional storage. With `DEBUG=false` and `DEMO_MODE=true`, `core.E001` detects a missing model registration. Verify the target database separately with `python manage.py migrate --check` including `comms.0001_initial`. Before release, confirm that a targeted Ask and its replay produce one HELD notice in the runner’s inbox on disposable data. Health checks connectivity only. No hosted verification has been performed.
 
 ## Release commands
 
