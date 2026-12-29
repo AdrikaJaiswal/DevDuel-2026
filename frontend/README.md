@@ -1,10 +1,10 @@
 # PINGO frontend
 
-React 19, TypeScript and Vite use one Django origin. [CONTRACT.md](CONTRACT.md) is the frozen copy of [backend/CONTRACT.md](../backend/CONTRACT.md). The application uses the 25 real operations. Test fixtures live under `src/test` only.
+React 19, TypeScript and Vite use one Django origin. [CONTRACT.md](CONTRACT.md) is the frozen copy of [backend/CONTRACT.md](../backend/CONTRACT.md). The application uses all 25 API operations.
 
 ## Local start
 
-For a new environment, follow [backend setup](../backend/CURRENT_STATE.md#setup-and-startup) once. In this configured checkout, run each command in its own terminal from the repository root.
+Use Node 24 and complete [backend setup](../backend/DEPLOYMENT.md#local-development) once. Run each block in a separate terminal from the repository root.
 
 ```sh
 backend/.venv/bin/python backend/manage.py runserver 127.0.0.1:8000
@@ -16,7 +16,7 @@ npm ci
 npm run dev
 ```
 
-Open [PINGO](http://localhost:5173) in separate browser profiles for each demo student. Skip `npm ci` on subsequent starts with an unchanged lockfile. The existing Node 25.2.1 installation runs all checks, though Vitest warns about its engine range. For a new build environment use a compatible Node 24 release.
+Open [PINGO](http://localhost:5173) in separate browser profiles for each demo student. Skip `npm ci` on subsequent starts with an unchanged lockfile.
 
 Vite forwards `/api` to `http://127.0.0.1:8000` without rewriting the path, Host or Origin. Set `PINGO_DEV_API` only when using another trusted local Django port. Browser requests always use relative URLs and include cookies. Use localhost in development or HTTPS for a hosted demo.
 
@@ -38,4 +38,4 @@ Vite forwards `/api` to `http://127.0.0.1:8000` without rewriting the path, Host
 
 ## Verification and release
 
-From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`. Run `python3 check_contract.py` from the repository root. The production build emits `dist/index.html` and versioned files under `dist/assets/`. Django and WhiteNoise serve the bundle and API together. See [release commands](../backend/DEPLOYMENT.md#release-commands) and [Phase 6 evidence](../PHASE_6_HANDOFF.md).
+From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`. Run `python3 check_contract.py` from the repository root. The production build emits `dist/index.html` and versioned files under `dist/assets/`. Django and WhiteNoise serve the bundle and API together. See [release commands](../backend/DEPLOYMENT.md#release-commands) and [demo checks](../backend/docs/demo.md).
