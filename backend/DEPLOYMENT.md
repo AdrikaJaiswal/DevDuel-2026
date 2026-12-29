@@ -1,21 +1,35 @@
 # Render preparation
 
-The optional [Blueprint](../render.yaml) describes a backend-only Python web service on a free plan with automatic deploys off. It creates no database definition. Nothing has been provisioned. Confirm hosting access, region, resource limits, database lifetime and backups before use.
+The optional [Blueprint](../render.yaml) describes one Python web service for Django and the built React UI on a free plan with automatic deploys off. It creates no database definition. Nothing has been provisioned. Confirm hosting access, region, resource limits, database lifetime and backups before use.
 
 **Hosted student access checks.** PR #7 registers Notice and supplies transactional storage. With `DEBUG=false` and `DEMO_MODE=true`, `core.E001` detects a missing model registration. Verify the target database separately with `python manage.py migrate --check` including `comms.0001_initial`. Before release, confirm that a targeted Ask and its replay produce one HELD notice in the runner’s inbox on disposable data. Health checks connectivity only. No hosted verification has been performed.
 
 ## Release commands
 
-Use `backend/` as the service root and `PYTHON_VERSION=3.11.16`. See [Render Python versions](https://render.com/docs/python-version) and [deployment phases](https://render.com/docs/deploys).
+Use the repository root as the service root and `PYTHON_VERSION=3.11.16`. See [Render Python versions](https://render.com/docs/python-version) and [deployment phases](https://render.com/docs/deploys).
 
 |Stage|Command or value|
 |---|---|
-|Build|`bash build.sh` installs `requirements.txt`, checks dependencies and deployment settings, then runs `python manage.py collectstatic --noinput`. WhiteNoise serves the generated manifest and compressed files.|
-|Migration|Inspect `python manage.py migrate --plan` and run `python manage.py migrate --noinput` once from the reviewed release, then `python manage.py migrate --check`.|
-|Start|`gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`|
+|Build|`bash backend/build.sh` builds the locked frontend, installs Python requirements, checks dependencies and deployment settings, then collects static files.|
+|Migration|From `backend/`, inspect `python manage.py migrate --plan` and run `python manage.py migrate --noinput` once from the reviewed release, then `python manage.py migrate --check`.|
+|Start|`cd backend && gunicorn config.wsgi:application --bind 0.0.0.0:$PORT`|
 |Health|`/api/v1/health` must return HTTP 200 and `data.ok=true`. A DB failure must return 503.|
 
 The free web service has no pre-deploy command. Run the migration from an authorized release environment with secure PostgreSQL access before routing traffic. On a plan with a pre-deploy step that step can run the same migration. Avoid a migration per worker. Health checks connectivity only. Verify applied migrations separately.
+
+### Frontend packaging
+
+The default build needs npm and a compatible Node runtime during the build stage. Verify both on the actual builder. The blueprint does not provision a separate Node service. The build script uses `npm ci --include=dev --no-audit --no-fund` and `npm run build`. Only Python is needed at runtime.
+
+For a Python builder without Node, the tested alternative is to create a release artifact in two stages. Run the following from the repository root on the Node builder.
+
+```sh
+(cd frontend && npm ci --include=dev --no-audit --no-fund && npm run build)
+```
+
+Transfer that exact revision’s `frontend/dist/` including `index.html` and `assets/` alongside `backend/` in the release workspace. Run `PINGO_PREBUILT_FRONTEND=1 bash backend/build.sh` there. This requires a builder that receives the artifact. A fresh Git checkout alone lacks the ignored bundle. Keep both `frontend/dist/` and `backend/staticfiles/` with the running application. Never commit build output.
+
+Django serves uncached HTML for the known client routes. WhiteNoise serves the collected Vite files at `/static/pingo/assets/` and the admin static files. Requests under `/api/`, `/admin/` and missing assets cannot fall through to the app. Verify the root, a refreshed history and UUID detail link, all script and font requests, and a missing API URL after release.
 
 ## Environment
 
