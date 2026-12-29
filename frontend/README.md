@@ -1,71 +1,91 @@
-# DevDuel-2026 — P!NGO frontend
+# PINGO frontend
 
-A mobile-first React + TypeScript implementation of the seven supplied P!NGO / Pickr / Pingr Figma screens.
+React 19 + Vite + TypeScript. The wire contract is [CONTRACT.md](CONTRACT.md), which is a
+byte-for-byte copy of `backend/CONTRACT.md`. Change both in one reviewed PR or not at all.
 
-## Tech stack
+## Running it
 
-- React 19 + TypeScript
-- Vite
-- React Router
-- CSS for the pixel-art visual layer
+The UI is same-origin only. Every request is a relative `/api/v1/...` path, so the dev
+server proxies to Django:
 
-## Run in VS Code
-
-1. Open the `DevDuel-2026` folder in VS Code.
-2. Install Node.js 18 or newer.
-3. Open the integrated terminal in this folder and run:
-
-   ```bash
-   npm install
-   npm run dev
-   ```
-
-4. Open the local URL printed by Vite (normally `http://localhost:5173`).
-
-## Screen files
-
-| Requested screen | React page file | Route |
-|---|---|---|
-| onboarding-1 | `src/pages/onboarding-1.tsx` | `/onboarding-1` |
-| onboarding-2.1 | `src/pages/onboarding-2.1.tsx` | `/onboarding-2.1` |
-| onboarding-2.2 | `src/pages/onboarding-2.2.tsx` | `/onboarding-2.2` |
-| Pickr-1 | `src/pages/Pickr-1.tsx` | `/Pickr-1` |
-| Home | `src/pages/Home.tsx` | `/home` |
-| Pingr-1 | `src/pages/Pingr-1.tsx` | `/Pingr-1` |
-| Pingr-2 | `src/pages/Pingr-2.tsx` | `/Pingr-2` |
-
-## Current interactions
-
-- `PLAY!` opens onboarding.
-- Onboarding captures a name and student email.
-- The Pickr list lets the user select a quest.
-- Home links to Pickr and Pingr.
-- Pingr lets the user create a new pickup ping.
-- Tapping a pending ping marks it completed.
-- Demo profile and ping data are saved in browser `localStorage`.
-
-The current data is local demo data so the frontend can be explored before the backend is ready.
-
-## Backend integration
-
-A typed API client is already prepared in `src/services/api.ts`. It exposes user registration, quest retrieval, ping retrieval, ping creation, and ping completion functions. The endpoint paths are placeholders until the backend API contract is finalized.
-
-When the backend is ready:
-
-1. Copy `.env.example` to `.env.local`.
-2. Set `VITE_API_BASE_URL` to the backend API base URL.
-3. Confirm the endpoint paths and request/response types in `src/services/api.ts` with the backend team.
-4. Replace the demo state calls in `src/context/AppProvider.tsx` with the corresponding API calls.
-
-## Build check
-
-```bash
-npm run typecheck
-npm run build
+```sh
+cd frontend
+npm ci
+npm run dev          # http://localhost:5173, proxies /api to 127.0.0.1:8000
 ```
 
-## Notes
+The proxy preserves the full path, `Host`, `Origin`, `Cookie`, `Set-Cookie` and
+`X-CSRFToken`. If it ever has to rewrite `Host`, add the exact browser origin to
+`CSRF_TRUSTED_ORIGINS` in the backend's private `.env` and restart Django.
 
-- The layout is tuned for a narrow, phone-like viewport and remains centered on desktop.
-- The pixel fonts are loaded from Google Fonts; if offline, the CSS falls back to monospace fonts.
-- No backend credentials or secrets are included.
+A phone's `localhost` is the phone. Rehearsing on a handset needs a reachable deployment,
+not this server.
+
+### Scripts
+
+| Command | Does |
+|---|---|
+| `npm run dev` | dev server with the `/api` proxy |
+| `npm run typecheck` | both tsconfigs, no emit |
+| `npm run lint` | ESLint |
+| `npm test` | Vitest, jsdom |
+| `npm run build` | typecheck then production bundle |
+
+## Layout
+
+```
+src/api/        transport, error classification, typed routes, wire types
+src/state/      session, locations, polling, server clock, navigation
+src/components/ ui primitives and the quest card
+src/screens/    one file per screen, plus its tests
+src/test/       fixture-only mock API
+```
+
+## Rules this code is built around
+
+These come from the contract and the handoff, and they are the reason the code looks
+the way it does.
+
+- **No role is ever sent.** One account can run and request. Switching views changes
+  nothing on the server.
+- **CSRF lives in memory.** `GET /auth/session` runs on load, even anonymously. The token
+  goes out as `X-CSRFToken` on every POST including login, and is replaced after login and
+  logout. Nothing is written to `localStorage`.
+- **One `Idempotency-Key` per deliberate intent.** A key is reused only while a write is
+  unconfirmed, and replaced as soon as the server answers definitively. See
+  `src/api/client.ts`.
+- **The server clock drives every countdown.** `serverTime` from any response sets the
+  offset. Hitting zero never changes state; it triggers a refetch.
+- **The handover code is a string, in component state, and nowhere else.** It is issued
+  only on the requester's tap at the actual exchange, never on mount or from a poll, and
+  is cleared on exit, expiry, reassignment, hold, logout and completion.
+- **Comms is not integrated.** Chat and notices render as unavailable. There is no
+  placeholder conversation and no unread count.
+
+## What is not done
+
+Honest list, because the contract's rules make overclaiming expensive.
+
+- **Nothing has been tested against a live backend.** The machine this was built on has
+  no PostgreSQL and no Python 3.11, so `backend/.venv` and `backend/.env` do not exist
+  here. All green results below are fixture-only.
+- **Chat and notices are stubs.** `GET/POST /quests/{q}/messages` and
+  `GET /notifications`, `POST /notifications/{n}/read` are typed in `src/api/endpoints.ts`
+  and unused. The teammate owns these four operations.
+- **No phone-width or screen-reader rehearsal.** The CSS targets 320–412 px and the
+  controls are labelled and focusable, but nobody has checked it on a real handset.
+- **`onHold` clearing the code is implemented but not covered by a test.** It needs a
+  poll cycle to trigger, which a unit test should not depend on. Verify it by hand.
+- **Reports do not show review status.** The contract returns only `{id, status:"OPEN"}`
+  and resolution is staff-only in Django Admin, so there is nothing to display yet.
+
+## Verifying by hand
+
+Once a backend is reachable, in two separate browser profiles:
+
+1. Runner signs in, opens a 1-slot run for 10 minutes.
+2. Two requesters target that run with different labels. Expect one hold and one `FULL`
+   that creates nothing.
+3. Runner converts the held one, locks, collects. The winner generates the code at the
+   gate; the runner types all six digits. Both see COMPLETED after a refresh.
+4. Repeat with an open request instead of a targeted one.
