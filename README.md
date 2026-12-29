@@ -17,8 +17,8 @@
 </p>
 
 <p>
-  <a href="LIVE_APPLICATION_URL"><img src="https://img.shields.io/badge/LIVE_DEMO-LIVE__APPLICATION__URL-141414?style=for-the-badge&labelColor=f4ff29" alt="Live Application Link" /></a>
-  <a href="DEMO_VIDEO_URL"><img src="https://img.shields.io/badge/DEMO_VIDEO-3--5_MIN_WALKTHROUGH-f4ff29?style=for-the-badge&labelColor=141414" alt="Demo Video Link" /></a>
+  <a href="https://pingo-0lue.onrender.com"><img src="https://img.shields.io/badge/LIVE_DEMO-OPEN_PINGO-141414?style=for-the-badge&labelColor=f4ff29" alt="Live Demo — Open PINGO" /></a>
+  <a href="https://drive.google.com/file/d/1_HJ6FT9Oc6Be8-Pz8u_0tU9yj22yyeRx/view?usp=sharing"><img src="https://img.shields.io/badge/DEMO_VIDEO-WATCH_WALKTHROUGH-f4ff29?style=for-the-badge&labelColor=141414" alt="Demo Video — Watch Walkthrough" /></a>
 </p>
 
 <p>
@@ -32,6 +32,7 @@
 </p>
 
 <p>
+  <a href="#2-live-deployment--demo">Live Demo</a> &middot;
   <a href="#4-how-pingo-works">How It Works</a> &middot;
   <a href="#6-system-architecture">Architecture</a> &middot;
   <a href="#9-local-installation-and-setup">Local Setup</a> &middot;
@@ -55,14 +56,21 @@ Everything is built around strict server-authoritative state: temporary slot res
 
 ---
 
-## 2. Live Application & Demo Video
+## 2. Live Deployment & Demo
 
-| Resource | Link | Status |
+Judges can evaluate the **hosted application directly in the browser over HTTPS** &mdash; no local installation or dependency setup is required. ([Section 9](#9-local-installation-and-setup) is only needed if you want to run PINGO from source locally.)
+
+| Resource | Link | Details |
 | :--- | :--- | :--- |
-| **Live Application** | `LIVE_APPLICATION_URL` | Placeholder &mdash; replace with deployed URL when supplied |
-| **Demonstration Video (3–5 min)** | `DEMO_VIDEO_URL` | Placeholder &mdash; replace with recorded walkthrough URL when supplied |
-| **Interactive API Docs (Local)** | `http://127.0.0.1:8000/api/docs/` | Served locally when `DEBUG=true` (disabled in production) |
+| **Live Application** | [https://pingo-0lue.onrender.com](https://pingo-0lue.onrender.com) | Deployed on Render over HTTPS (single-origin) |
+| **Demonstration Video (3–5 min)** | [Watch Walkthrough on Google Drive](https://drive.google.com/file/d/1_HJ6FT9Oc6Be8-Pz8u_0tU9yj22yyeRx/view?usp=sharing) | Guided end-to-end product walkthrough |
+| **Interactive API Docs (Local)** | `http://127.0.0.1:8000/api/docs/` | Local only when `DEBUG=true` (disabled on the live deployment) |
 | **Frozen API Contract** | [backend/CONTRACT.md](backend/CONTRACT.md) | Byte-identical copy at [frontend/CONTRACT.md](frontend/CONTRACT.md) |
+
+- **Hosted Stack:** React and TypeScript frontend served with a Django backend on **Render**, backed by a **Neon PostgreSQL** database.
+- **Single-Origin Delivery:** Gunicorn serves the Django app and REST API alongside static Vite assets delivered by WhiteNoise under the same HTTPS origin.
+- **Free-Tier Cold Start:** The hosted service runs on Render's free tier, so the first request after a period of inactivity may take a moment to wake up before responding.
+- **Judge Access (No Setup Needed):** Open [https://pingo-0lue.onrender.com](https://pingo-0lue.onrender.com), select **PLAY!**, and sign in with the synthetic demo credentials supplied privately with our submission (never posted in this public repository). To test both roles side by side (`PICKR` and `PINGR`), open a second browser profile or incognito window and sign in with a second demo account.
 
 ---
 
@@ -549,7 +557,7 @@ Every highlight below is implemented in [backend/core/](backend/core/) and [back
 
 ## 14. Deployment
 
-The repository includes an optional single-origin Render Blueprint at [render.yaml](render.yaml) (Python `3.11.16`, free web service, `autoDeployTrigger: "off"`, external PostgreSQL required). Full operational procedures live in [backend/DEPLOYMENT.md](backend/DEPLOYMENT.md).
+The live demo at [https://pingo-0lue.onrender.com](https://pingo-0lue.onrender.com) runs as a single-origin **Render** web service (Python `3.11.16`, Gunicorn + WhiteNoise) connected to an external **Neon PostgreSQL** database over HTTPS. The repository includes the corresponding Render Blueprint at [render.yaml](render.yaml) (free web service, `autoDeployTrigger: "off"`, external PostgreSQL supplied separately). Full operational procedures live in [backend/DEPLOYMENT.md](backend/DEPLOYMENT.md).
 
 ### Release Stages
 
