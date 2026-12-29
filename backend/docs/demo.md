@@ -1,22 +1,20 @@
-# PINGO communications rehearsal
+# PINGO demo and verification
 
-Tested base `3cf918e` on `feature/pingo-comms` with local post-merge compatibility changes.
-Use PowerShell from `backend`, Python 3.11 and a local PostgreSQL role with database creation rights.
-Django starts its own loopback server. No development seed or external server is needed.
+Follow [local setup](../DEPLOYMENT.md#local-development) and the [three-profile rehearsal](../../frontend/README.md#rehearsal) to demonstrate a pickup. Use synthetic parcels only. Keep passwords, cookies, handover codes and chat out of screenshots and logs.
 
-## Run the demo
+## Automated checks
 
-```powershell
-.venv/Scripts/python.exe -X utf8 manage.py shell -c "from django.db import connection; from django.core.management import call_command; from uuid import uuid4; connection.settings_dict['TEST']['NAME']='test_comms_'+uuid4().hex; call_command('test', 'comms', 'qa')"
+From `backend/` with the Python 3.11 virtual environment active, use a local PostgreSQL role that can create a disposable test database. Django starts its own loopback server and removes the test database afterwards. No seed or external server is needed. Stop if prompted to replace an existing database.
+
+```sh
+python -X utf8 manage.py test comms qa.test_comms_http
 ```
 
-For HTTP alone, remove `'comms', ` from the test labels. For full regression use
-`call_command('test')` with the same random database setup. Stop if asked to replace any database.
-Django migrates and removes the new test database. Keep credentials, cookies and chat out of logs.
+Run `python -X utf8 manage.py test` for the full backend suite. Compare API behavior with the [frozen contract](../CONTRACT.md).
 
 ## Live HTTP walkthrough
 
-`qa/test_comms_http.py` creates synthetic students and a location. All subsequent actions use
+The [HTTP suite](../qa/test_comms_http.py) creates synthetic students and a location. All subsequent actions use
 the public API under `/api/v1` with independent cookies, rotated CSRF tokens and UUID intent keys.
 
 1. Sign in the requester, runner and stranger. The runner creates a run. The requester targets it with a quest. Accept the HELD quest as the runner and retain the returned assignmentId.
@@ -27,8 +25,7 @@ the public API under `/api/v1` with independent cookies, rotated CSRF tokens and
 
 ## Live lifecycle checks
 
-The other three HTTP tests each start with an open quest, acceptance and a requester message.
-Run the same QA suite above. No manual state changes are needed for these scenarios.
+Lifecycle tests start with an open quest, acceptance and a requester message.
 
 - Collect the parcel. The requester receives COLLECTED. Both participants can still chat.
   Issue the in-app handover value and verify it in memory. Repeat verification with the same key.
@@ -44,7 +41,7 @@ thread reads and fresh sends, plus the original sender's retry. Cancellation che
 
 ## Database and service tests
 
-`comms/tests.py` uses isolated fixtures for expiry, collected custody, replacement cursors and
+The [communications suite](../comms/tests.py) uses isolated fixtures for expiry, collected custody, replacement cursors and
 tied timestamps with intervening inserts. It also exercises strict JSON, CSRF, recipient scope,
 throttling, unsafe text and simultaneous sends over separate PostgreSQL connections.
 Filtering obvious codes and links cannot detect every secret.
@@ -53,34 +50,3 @@ The staff return test uses the resolution service directly with a synthetic auth
 It verifies RESOLVED for both participants and continued chat denial after return.
 Injected second-insert failures roll back the first notice and the associated state change
 for both resolution and completion. Retrying successfully creates one notice per participant.
-
-## Integrated results
-
-Windows Python 3.11 and PostgreSQL passed 18/18 targeted tests, including four live HTTP tests.
-Django checks passed. The local migration plan contained only core 0004 and 0005.
-Both applied with existing core and comms row counts unchanged.
-`showmigrations core comms` confirmed core 0001-0005 and comms 0001 applied.
-`makemigrations --check --dry-run` and `migrate --check` passed.
-Strict OpenAPI validation passed for 25 operations using temporary output.
-All four comms success examples and both POST examples validated against their schemas.
-Native `check_contract.py` reported missing examples on CRLF. Temporary committed LF copies passed
-all three examples. Use Python UTF-8 mode for full discovery on Windows because
-`tests/test_contract.py` reads the contract using the default encoding.
-
-Frontend and phone rehearsal remain pending.
-
-## Shared test handoff for Karthikk
-
-The default Windows run reported 254 tests, two failures and one CP1252 import error.
-With `-X utf8`, full discovery ran 256 tests. 254 passed, two failed and none were skipped.
-Django removed the disposable databases. Both failures belong to
-`tests/test_hardening.py::CommsBoundaryTests`.
-
-- `test_development_placeholder_is_explicit_and_retries_do_not_repeat_it` expects a warning.
-  Real storage inserts one HELD notice across retries and emits no placeholder warning.
-- `test_hosted_demo_blocked_and_pending_notice_rolls_back` expects `core.E001`.
-  With Notice registered, the hosted-demo storage check correctly returns no issues.
-
-Replace these placeholder expectations with persistence and rollback assertions at integration,
-remove the sentinel handling in `core.transitions` and read the frozen contract explicitly as UTF-8
-in the shared contract test. The shared files remain unchanged in this branch.

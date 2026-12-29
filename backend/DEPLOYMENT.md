@@ -1,8 +1,30 @@
-# Render preparation
+# PINGO deployment and operations
 
-The optional [Blueprint](../render.yaml) describes one Python web service for Django and the built React UI on a free plan with automatic deploys off. It creates no database definition. Nothing has been provisioned. Confirm hosting access, region, resource limits, database lifetime and backups before use.
+[Hosted demo](https://pingo-0lue.onrender.com) · [Architecture](DECISIONS.md) · [Demo and verification](docs/demo.md)
 
-**Hosted student access checks.** PR #7 registers Notice and supplies transactional storage. With `DEBUG=false` and `DEMO_MODE=true`, `core.E001` detects a missing model registration. Verify the target database separately with `python manage.py migrate --check` including `comms.0001_initial`. Before release, confirm that a targeted Ask and its replay produce one HELD notice in the runner’s inbox on disposable data. Health checks connectivity only. No hosted verification has been performed.
+The optional [Render Blueprint](../render.yaml) defines one Python web service for Django and React with automatic deploys off. Supply PostgreSQL separately. Confirm resource limits, database lifetime and backups before use.
+
+## Local development
+
+Use Python 3.11 and a dedicated local PostgreSQL database. Start in the repository root on macOS or Linux.
+
+```sh
+python3.11 check_contract.py
+python3.11 -m venv backend/.venv
+cd backend
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python init_local.py
+```
+
+[`init_local.py`](init_local.py) creates an owner-only, ignored `.env` from [the template](.env.example) with fresh secrets. It preserves an existing file. Check that `DATABASE_URL` targets your local database before migrating. The default uses the `pingo` database over a Unix socket. Process environment variables take precedence.
+
+```sh
+.venv/bin/python manage.py migrate --plan
+.venv/bin/python manage.py migrate --noinput
+.venv/bin/python manage.py seed_demo
+```
+
+The seeder creates four synthetic students and three pickup locations. Each student can use either role. Find the usernames in [`DEMO_STUDENTS`](config/settings.py) and the matching `DEMO_<UPPERCASE_USERNAME>_PASSWORD` entries in your private local file. Seeding preserves existing passwords and disabled locations. Follow [local start](../frontend/README.md#local-start) to start both servers.
 
 ## Release commands
 
@@ -37,15 +59,29 @@ Django serves uncached HTML for the known client routes. WhiteNoise serves the c
 - Supply independent high-entropy `SECRET_KEY` and `HANDOVER_SECRET` of at least 50 characters in the service secret manager. Keep them stable across workers. Never copy local demo secrets into a deployment.
 - Explicitly set `DEBUG=false` in the process environment to prevent local `.env` loading. Supply exact hostnames without ports or wildcard suffixes in `ALLOWED_HOSTS`, including the [health probe host](https://render.com/docs/health-checks). In `CSRF_TRUSTED_ORIGINS` list exact HTTPS origins without paths. Verify the edge strips and sets `X-Forwarded-Proto` before enabling the blueprint's `TRUST_PROXY_HTTPS=true`. Only the public readiness path bypasses Django redirects behind that proxy. Verify the public edge redirects HTTP.
 - Use a dedicated HTTPS hostname. Default production HSTS lasts one hour and covers subdomains. Django flags `security.W021` because preload is off. Only set `HSTS_PRELOAD=true` after confirming long-term HTTPS across subdomains. This opts into a one-year header and the preload directive. It does not register the site.
-- For an authorized hosted demo after integration, enable `DEMO_MODE`, verify the target database and supply the four `DEMO_*_PASSWORD` variables from [the template](.env.example) privately to a one-off job. Use independent random passwords of at least 16 characters. Run `python manage.py seed_demo --allow-production` explicitly. Keep seeding out of builds and worker startup. The command preserves existing passwords and disabled locations. Use private interactive `changepassword` and `createsuperuser` commands for operator setup.
+- For an authorized hosted demo, enable `DEMO_MODE`, verify the target database and supply the four `DEMO_*_PASSWORD` variables from [the template](.env.example) privately to a one-off job. Use independent random passwords of at least 16 characters. Run `python manage.py seed_demo --allow-production` explicitly. Keep seeding out of builds and worker startup. The command preserves existing passwords and disabled locations. Use private interactive `changepassword` and `createsuperuser` commands for operator setup.
 
 ## Operations and recovery
 
-- Schedule `python manage.py reconcile_expiry` **every minute** in `backend/` with the same application release and database. The default page is 100 IDs. Alert on errors and missed runs. Overlap and retries are safe. Also run `python manage.py purge_replays` regularly to remove metadata after its 24-hour lifetime. Neither job is installed by the blueprint. Coordinate 24-hour chat cleanup with comms.
+- Schedule `python manage.py reconcile_expiry` **every minute** in `backend/` with the same application release and database. The optional `--batch-size` accepts 1–100 due IDs per page and defaults to 100. Reads and writes also enforce deadlines. Alert on errors and missed runs. Overlap and retries are safe. Also run `python manage.py purge_replays` regularly to remove metadata after its 24-hour lifetime. Neither job is installed by the blueprint. The 24-hour demo chat cleanup needs a separate process. `purge_replays` only removes replay metadata.
 - Monitor response status, latency, lock waits, connections and worker failures. Keep access logs free of request bodies, query strings, cookies, tokens and database parameters. Check the host, proxy and log drains separately from Django. Restrict operator access and keep debug tools disabled.
 - Before migration, record the release revision and applied migrations. Confirm a recoverable provider snapshot or use `pg_dump -Fc` with private connection settings and restricted encrypted storage outside the checkout. Treat backups as sensitive. Rehearse `pg_restore --exit-on-error --no-owner --no-acl` into a **new isolated database**. Check migration state, counts, custody links, triggers, permissions and API smoke tests before relying on the backup. Archive listing alone cannot verify a restore.
 - Inspect `migrate --plan` and test upgrades on a restored copy. On failure stop traffic and scheduled writers. Roll back the application only against a compatible schema. Otherwise use a reviewed forward repair or validate a separately restored database and reconcile intervening writes, especially custody and audit events, before switching. Resume workers, verify health and run expiry again.
 
+### Staff actions
+
+Use a separate browser profile for staff. Grant only the permissions needed for each task.
+
+|Admin task|Permissions and procedure|
+|---|---|
+|`/admin/core/report/?state=open`|Active staff with `core.view_report` and `core.resolve_report` select one report, choose **Resolve one open report**, give the reason and confirm.|
+|`/admin/core/assignment/?overdue=yes`|`core.view_assignment` lists unresolved collections at least 30 minutes old, including disputed work.|
+|`/admin/core/profile/`|`core.view_profile` and `core.deactivate_student` allow **Deactivate one student account** with a reason. Existing assignments stay intact.|
+
+Dismissal rechecks deadlines. Cancellation needs explicit verification of non-collection. A manual return or delivery requires a non-sensitive evidence reference. Completed history can only be dismissed. See [resolution rules](DECISIONS.md#reports-and-staff-actions). Never include credentials, codes, private messages or personal details in staff notes.
+
 ## Release verification
+
+With `DEBUG=false` and `DEMO_MODE=true`, `core.E001` detects a missing Notice model. Check `comms.0001_initial` with `python manage.py migrate --check`. On disposable data, confirm that a targeted Ask and its replay produce a single HELD notice in the runner’s inbox.
 
 Recheck `python manage.py check --deploy` with the actual flags, the exact host and scheme, two independent logins, secure cookies, logout revocation, admin assets, health failure handling and login throttling behind the real proxy. Keep docs disabled publicly. CI exercises strict deployment checks with synthetic hosts, student access disabled and temporary HSTS preload. Verify one-origin frontend routing separately. Use synthetic data only.

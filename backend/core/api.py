@@ -112,7 +112,7 @@ def exception_handler(exc, context):
 
 
 def mutation(scope: str, *, status: int | None = None):
-    """Guard a DRF POST handler returning a resource UUID. See TEAMMATE_HANDOFF.md."""
+    """Guard a DRF POST handler returning a resource UUID. See DECISIONS.md."""
     from .mutations import execute
 
     if status is None:
