@@ -62,3 +62,5 @@ coverage/
 .vite/
 .parcel-cache/
 *.tsbuildinfo
+
+zztemp/
