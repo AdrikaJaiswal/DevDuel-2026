@@ -192,6 +192,14 @@ Every feature below is implemented in the current repository and wired end to en
 
 ---
 
+## Original UI/UX Design
+
+PINGO's retro pixel-art visual identity, custom branding (`PICKR` and `PINGR`), screen layouts, and end-to-end user flows were conceptualized and designed from scratch by our team in Figma before implementation.
+
+- **Official Figma Design File:** [View PINGO Design System & Prototypes on Figma](https://www.figma.com/design/oxRa82JwadC6Z1P4jj0D7J/Dev-Duel?node-id=0-1&t=ttxJImDGjd7xLI6K-1)
+
+---
+
 ## 6. System Architecture
 
 ```mermaid
