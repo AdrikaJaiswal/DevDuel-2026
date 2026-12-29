@@ -7,6 +7,7 @@
  * whatever the run's status is.
  */
 
+import roleLogo from '../assets/pickr.svg'
 import { useCallback, useState } from 'react'
 import type { Run } from '../api/types'
 import { Button, EmptyState, Spinner } from '../components/ui'
@@ -49,9 +50,10 @@ export function Runs({ nav }: { nav: Nav }) {
         </Button>
       </header>
 
+      <img src={roleLogo} alt="PICKR" className="role-logo" />
       <h1>Your runs</h1>
 
-      {loading ? <Spinner label="Loading runs" /> : null}
+      {loading && !polling.hasError ? <Spinner label="Loading runs" /> : null}
 
       {error || polling.hasError ? (
         <p className="banner banner--error" role="alert">
@@ -103,7 +105,7 @@ export function Runs({ nav }: { nav: Nav }) {
               </div>
               <p className="faint">
                 Ended with {run.available} of {run.capacity} slots unused. Collected parcels
-                stay in your history.
+                remain active until handover.
               </p>
               <Button variant="ghost" onClick={() => nav.go({ name: 'run', runId: run.id })}>
                 Open run

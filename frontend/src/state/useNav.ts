@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 /**
  * Navigation.
@@ -23,30 +23,57 @@ export type QuestTab = 'pending' | 'active' | 'history'
 export interface Nav {
   view: View
   go: (view: View) => void
+  replace?: (view: View) => void
   back: () => void
   canGoBack: boolean
 }
 
-export function useNav(initial: View = { name: 'home' }): Nav {
-  const [stack, setStack] = useState<View[]>([initial])
+function pathFor(view: View) {
+  switch (view.name) {
+    case 'home': return '/'
+    case 'quests': return '/quests/' + view.tab
+    case 'quest': return '/quest/' + view.questId
+    case 'run': return '/run/' + view.runId
+    default: return '/' + view.name
+  }
+}
 
-  const go = useCallback((view: View) => {
-    setStack((current) => {
-      const top = current[current.length - 1]
-      // Re-picking the current view is a no-op, not a new history entry.
-      if (top.name === view.name && JSON.stringify(top) === JSON.stringify(view)) return current
-      return [...current, view]
-    })
+function currentView(): View {
+  const [, name, id] = window.location.pathname.split('/')
+  if (name === 'ask' || name === 'runs' || name === 'newRun' || name === 'notices') return { name }
+  if (name === 'quests' && (id === 'active' || id === 'history' || id === 'pending')) {
+    return { name, tab: id }
+  }
+  if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+    if (name === 'quest') return { name, questId: id }
+    if (name === 'run') return { name, runId: id }
+  }
+  return { name: 'home' }
+}
+
+export function useNav(): Nav {
+  const [view, setView] = useState(currentView)
+  useEffect(() => {
+    const pop = () => setView(currentView())
+    window.addEventListener('popstate', pop)
+    return () => window.removeEventListener('popstate', pop)
   }, [])
+  useEffect(() => { window.scrollTo(0, 0) }, [view])
 
+  const replace = useCallback((next: View) => {
+    if (pathFor(view) !== pathFor(currentView())) return
+    window.history.replaceState(window.history.state, '', pathFor(next))
+    setView(next)
+  }, [view])
+  const go = useCallback((next: View) => {
+    if (pathFor(next) === window.location.pathname) return
+    if (view.name === 'quests' && next.name === 'quests') return replace(next)
+    window.history.pushState({ pingo: true }, '', pathFor(next))
+    setView(next)
+  }, [replace, view])
   const back = useCallback(() => {
-    setStack((current) => (current.length > 1 ? current.slice(0, -1) : current))
-  }, [])
-
-  const view = stack[stack.length - 1]
-
-  return useMemo(
-    () => ({ view, go, back, canGoBack: stack.length > 1 }),
-    [view, go, back, stack.length],
-  )
+    if (window.history.state?.pingo) window.history.back()
+    else replace({ name: 'home' })
+  }, [replace])
+  return { view, go, replace, back, canGoBack: view.name !== 'home' }
 }

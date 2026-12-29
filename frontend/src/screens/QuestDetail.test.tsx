@@ -151,3 +151,19 @@ describe('runner verifies the code', () => {
     expect(server?.postsTo('/quests/q-1/verify')).toHaveLength(0)
   })
 })
+describe('receipt protection during polling', () => {
+  it.each(['disputed', 'completed', 'reassigned'])('clears the displayed code when %s', async (change) => {
+    const detail = quest({ status: 'COLLECTED', assignmentId: 'a-1', runner: RUNNER })
+    server = installMockApi({ detail })
+    renderDetail()
+    await userEvent.click(await screen.findByRole('button', { name: /generate handover code/i }))
+    await screen.findByText(/^\d{6}$/)
+    if (change === 'disputed') detail.onHold = true
+    if (change === 'completed') detail.status = 'COMPLETED'
+    if (change === 'reassigned') detail.assignmentId = 'a-2'
+    window.dispatchEvent(new Event('focus'))
+    await waitFor(() => expect(screen.queryByText(/^\d{6}$/)).not.toBeInTheDocument())
+    expect(server.postsTo('/quests/q-1/code')).toHaveLength(1)
+    if (change === 'disputed') expect(screen.queryByLabelText('Message')).not.toBeInTheDocument()
+  })
+})

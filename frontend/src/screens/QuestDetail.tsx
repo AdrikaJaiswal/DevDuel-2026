@@ -19,6 +19,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../api/errors'
 import type { Detail, ReportReason } from '../api/types'
+import avatar from '../assets/avatar.svg'
+import { Chat } from '../components/Chat'
+import { useRetry } from '../state/useRetry'
 import { QuestCard } from '../components/QuestCard'
 import {
   Banner,
@@ -29,7 +32,7 @@ import {
   Spinner,
   TextInput,
 } from '../components/ui'
-import { formatCountdown, secondsUntil } from '../state/serverClock'
+import { formatCountdown, secondsUntil, serverNow } from '../state/serverClock'
 import { useLocations } from '../state/LocationsContext'
 import { useSession } from '../state/SessionContext'
 import { useNow } from '../state/useNow'
@@ -69,39 +72,49 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
   const [code, setCode] = useState<{ value: string; expiresAt: string } | null>(null)
   const [issuedAt, setIssuedAt] = useState<number | null>(null)
   const [codeError, setCodeError] = useState<string | null>(null)
-  const [codeRetryAfter, setCodeRetryAfter] = useState<number | null>(null)
+  const retry = useRetry()
   const [entry, setEntry] = useState('')
   const [verifyError, setVerifyError] = useState<string | null>(null)
   const lastAssignment = useRef<string | null>(null)
 
   const load = useCallback(async () => {
-    const next = await api.questDetail(questId)
-    setDetail(next)
-    setError(null)
-    setLoading(false)
+    try {
+      const next = await api.questDetail(questId)
+      setDetail(next)
+      setError(null)
+    } catch (cause) {
+      if (cause instanceof ApiError && (cause.status === 403 || cause.status === 404)) {
+        setDetail(null)
+        setError('This parcel is missing or you can no longer see it.')
+      } else {
+        setError('Could not refresh this parcel. Check your connection and try again.')
+      }
+      throw cause
+    } finally {
+      setLoading(false)
+    }
   }, [api, questId])
 
   const polling = usePolling(load, { intervalMs: 5000 })
-
-  useEffect(() => {
-    if (polling.hasError) setError('Could not refresh this parcel.')
-  }, [polling.hasError])
-
+  const blocked = !polling.isOnline || !!error || busy
   const quest = detail?.quest ?? null
   const isRequester = Boolean(quest && user && quest.requester.id === user.id)
   const isRunner = Boolean(quest && user && quest.runner?.id === user.id)
   const onHold = quest?.onHold ?? false
 
-  // Clear the code on unmount. Leaving the screen ends the display.
-  useEffect(() => () => setCode(null), [])
-
-  // Reassignment, hold and completion each end the display.
+  // Losing assignment access invalidates both sides of the exchange.
   useEffect(() => {
-    if (!quest) return
-    if (lastAssignment.current && lastAssignment.current !== quest.assignmentId) setCode(null)
-    lastAssignment.current = quest.assignmentId
-    if (onHold || quest.status === 'COMPLETED') setCode(null)
-  }, [quest, onHold])
+    if (!user || onHold || quest?.status !== 'COLLECTED' || lastAssignment.current !== quest.assignmentId) {
+      setCode(null)
+      setEntry('')
+      setVerifyError(null)
+      setCodeError(null)
+      setIssuedAt(null)
+    }
+    lastAssignment.current = quest?.assignmentId ?? null
+  }, [quest, onHold, user])
+
+  useEffect(() => { setSheet(null) }, [quest?.status, quest?.assignmentId, onHold])
 
   // Expiry clears it too. Zero never means "still fine".
   useEffect(() => {
@@ -111,44 +124,41 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
     }
   }, [code, now])
 
-  // Signing out ends it as well.
-  useEffect(() => {
-    if (!user) setCode(null)
-  }, [user])
-
-  const afterMutation = useCallback(() => {
-    void load()
+  const afterMutation = () => {
     refreshLocations()
-  }, [load, refreshLocations])
+    return polling.refresh()
+  }
 
   const generate = async () => {
     setBusy(true)
     setCodeError(null)
-    setCodeRetryAfter(null)
     try {
       const issued = await api.requestCode(questId)
       // Six characters, exactly as returned. Leading zeros are significant.
       setCode({ value: issued.code, expiresAt: issued.expiresAt })
-      setIssuedAt(Date.now())
+      setIssuedAt(serverNow())
       setEntry('')
       setVerifyError(null)
       setAnnouncement('Handover code shown. Read the six digits to the runner.')
-      afterMutation()
+      await afterMutation()
     } catch (cause) {
+      retry.record(cause)
+      if (!(cause instanceof ApiError) || cause.unconfirmed || cause.code === 'ON_HOLD') setCode(null)
       if (cause instanceof ApiError && cause.code === 'CODE_ALREADY_ISSUED') {
         setCodeError(
           'A code was already issued and its value cannot be recovered. Wait for the ' +
             'cooldown, then generate again.',
         )
-        setCodeRetryAfter(cause.retryAfterSeconds)
-        setIssuedAt((current) => current ?? Date.now())
+        setCode(null)
+        setIssuedAt(serverNow())
       } else {
         setCodeError(
           cause instanceof ApiError
             ? `${cause.message}${cause.retryAfterSeconds ? ` Try again in ${cause.retryAfterSeconds}s.` : ''}`
-            : 'The code was not issued. Nothing was saved.',
+            : 'Code issuance unconfirmed.',
         )
       }
+      await afterMutation()
     } finally {
       setBusy(false)
     }
@@ -169,17 +179,19 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       setEntry('')
       setAnnouncement('Handover confirmed. The parcel is completed.')
       setNotice('Handed over. Both of you see this as completed after a refresh.')
-      afterMutation()
+      await afterMutation()
     } catch (cause) {
       if (cause instanceof ApiError) {
         setVerifyError(
           `${cause.message}${cause.retryAfterSeconds ? ` Try again in ${cause.retryAfterSeconds}s.` : ''}`,
         )
+        retry.record(cause)
+        if (cause.definitive) setEntry('')
         if (cause.code === 'ON_HOLD') setCode(null)
       } else {
         setVerifyError('That check did not complete. Nothing was confirmed.')
       }
-      afterMutation()
+      await afterMutation()
     } finally {
       setBusy(false)
     }
@@ -190,13 +202,13 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
     setBusy(true)
     try {
       await api.collect(questId, { assignmentId: quest.assignmentId, authorized: true })
-      setNotice('Collection confirmed. Generate the code when you meet at the gate.')
+      setNotice('Collection confirmed. Ask the requester for their code at handover.')
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } catch (cause) {
       setNotice(cause instanceof ApiError ? cause.message : 'Collection was not recorded.')
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } finally {
       setBusy(false)
     }
@@ -208,11 +220,11 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       await api.cancel(questId)
       setNotice('Cancelled.')
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } catch (cause) {
       setNotice(cause instanceof ApiError ? cause.message : 'Cancellation did not apply.')
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } finally {
       setBusy(false)
     }
@@ -223,15 +235,17 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
     try {
       // The exact enum, submitted once.
       await api.report(questId, { reason })
+      setCode(null)
+      setEntry('')
       setNotice('Report submitted. A staff operator will review it.')
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } catch (cause) {
       setNotice(
         cause instanceof ApiError ? cause.message : 'The report was not submitted.',
       )
       setSheet(null)
-      afterMutation()
+      await afterMutation()
     } finally {
       setBusy(false)
     }
@@ -254,7 +268,8 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
           </Button>
         </header>
         <Banner tone="error" title="Parcel unavailable">
-          This parcel is missing or you can no longer see it.{' '}
+          {error || 'This parcel is unavailable.'}
+          <Button variant="ghost" onClick={polling.refresh}>Retry</Button>
           <Button variant="ghost" onClick={nav.back}>
             Go back
           </Button>
@@ -268,8 +283,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
     ['ACCEPTED', 'COLLECTED', 'COMPLETED'].includes(quest.status) && !onHold
   const cooldownLeft =
     issuedAt === null ? 0 : Math.max(0, Math.ceil((issuedAt + REISSUE_COOLDOWN_MS - now) / 1000))
-  const serverFloor = codeRetryAfter ?? 0
-  const canReissue = cooldownLeft === 0 && serverFloor === 0
+  const canReissue = cooldownLeft === 0 && !retry.seconds
   const chatEligible = detail.canChat && !onHold && ['ACCEPTED', 'COLLECTED'].includes(quest.status)
 
   return (
@@ -285,6 +299,12 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
 
       <h1>Parcel details</h1>
 
+      {quest.runner && (
+        <div className="profile">
+          <img className="avatar" src={avatar} alt="" />
+          <span>{isRequester ? quest.runner.alias : quest.requester.alias}</span>
+        </div>
+      )}
       <QuestCard
         quest={quest}
         locationName={locationName}
@@ -293,7 +313,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       />
 
       {notice ? (
-        <Banner tone="info" title="Updated">
+        <Banner tone="info" title="Parcel activity">
           {notice}
         </Banner>
       ) : null}
@@ -312,20 +332,16 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
         <section className="panel">
           <h3>Parcel label</h3>
           <p className="mono">{detail.parcelRef}</p>
-          <p className="faint">
-            Shown to you because you are part of this handover. It disappears when access
-            ends.
-          </p>
         </section>
       ) : null}
 
       {/* --- requester actions --- */}
-      {isRequester && !onHold ? (
+      {isRequester && !onHold && ['PENDING', 'HELD', 'COLLECTED'].includes(quest.status) ? (
         <section className="stack">
           <h2>What you can do</h2>
 
           {quest.status === 'PENDING' || quest.status === 'HELD' ? (
-            <Button variant="danger" onClick={() => setSheet({ kind: 'confirmCancel' })}>
+            <Button variant="danger" disabled={blocked} onClick={() => setSheet({ kind: 'confirmCancel' })}>
               Cancel request
             </Button>
           ) : null}
@@ -358,14 +374,12 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
               <Button
                 variant="primary"
                 busy={busy}
-                disabled={!canReissue}
+                disabled={blocked || !canReissue}
                 onClick={() => void generate()}
               >
-                {code
-                  ? canReissue
-                    ? 'Generate a new code'
-                    : `New code in ${formatCountdown(cooldownLeft)}`
-                  : 'Generate handover code'}
+                {!canReissue
+                  ? `New code in ${formatCountdown(Math.max(cooldownLeft, retry.seconds))}`
+                  : code ? 'Generate a new code' : 'Generate handover code'}
               </Button>
               <p className="faint">
                 Generating again replaces the old code. A lost code cannot be recovered, only
@@ -377,7 +391,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       ) : null}
 
       {/* --- runner actions --- */}
-      {isRunner && !onHold ? (
+      {isRunner && !onHold && ['ACCEPTED', 'COLLECTED'].includes(quest.status) ? (
         <section className="stack">
           <h2>What you can do</h2>
 
@@ -387,7 +401,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
                 Only confirm this once you have physically collected the parcel and are
                 authorised to carry it.
               </p>
-              <Button variant="primary" onClick={() => setSheet({ kind: 'confirmCollect' })}>
+              <Button variant="primary" disabled={blocked} onClick={() => setSheet({ kind: 'confirmCollect' })}>
                 Confirm collection
               </Button>
             </>
@@ -409,7 +423,8 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
                     code
                     value={entry}
                     inputMode="numeric"
-                    autoComplete="one-time-code"
+                    autoComplete="off"
+                    disabled={busy}
                     maxLength={6}
                     placeholder="••••••"
                     invalid={Boolean(verifyError)}
@@ -420,8 +435,8 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
                   />
                 )}
               </Field>
-              <Button variant="primary" busy={busy} disabled={entry.length !== 6} onClick={() => void verify()}>
-                Verify handover
+              <Button variant="primary" busy={busy} disabled={blocked || !!retry.seconds || entry.length !== 6} onClick={() => void verify()}>
+                {retry.seconds ? `Retry in ${retry.seconds}s` : 'Verify handover'}
               </Button>
             </>
           ) : null}
@@ -429,7 +444,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       ) : null}
 
       {quest.status === 'ACCEPTED' && isRequester && !onHold ? (
-        <Button variant="danger" onClick={() => setSheet({ kind: 'confirmCancel' })}>
+        <Button variant="danger" disabled={blocked} onClick={() => setSheet({ kind: 'confirmCancel' })}>
           Cancel before collection
         </Button>
       ) : null}
@@ -439,15 +454,14 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
       {/* --- chat --- */}
       <section className="stack">
         <h2>Chat</h2>
-        {chatEligible ? (
-          // Comms is not integrated. Eligibility is not delivery.
-          <p className="muted">
-            You are allowed to talk about this handover, but messaging is not connected yet.
-            Nothing has been sent.
-          </p>
+        {chatEligible && quest.assignmentId ? (
+          <Chat key={quest.assignmentId} questId={questId} assignmentId={quest.assignmentId}
+            onClosed={polling.refresh} />
         ) : (
           <p className="muted">
-            Chat is not available here. It closes when the handover ends or a dispute opens.
+            {quest.status === 'PENDING' || quest.status === 'HELD'
+              ? 'Chat opens after a runner accepts.'
+              : 'Chat is closed.'}
           </p>
         )}
       </section>
@@ -463,7 +477,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
               <Button
                 key={reason.id}
                 variant="danger"
-                onClick={() => setSheet({ kind: 'report', reason: reason.id })}
+                disabled={blocked} onClick={() => setSheet({ kind: 'report', reason: reason.id })}
               >
                 {reason.label}
               </Button>
@@ -472,15 +486,15 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
         ) : (
           <p className="muted">
             {onHold
-              ? 'This parcel is under review. Report when it is resolved.'
+              ? 'A staff member is reviewing this parcel.'
               : 'Reporting opens once a runner is assigned.'}
           </p>
         )}
       </section>
 
       <section className="stack">
-        <Button variant="ghost" onClick={() => void logout()}>
-          Log out and clear everything
+        <Button variant="ghost" disabled={!polling.isOnline || busy} onClick={() => void logout()}>
+          Log out
         </Button>
       </section>
 
@@ -493,6 +507,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
         confirmLabel="I collected it"
         cancelLabel="Not yet"
         busy={busy}
+        disabled={blocked}
         onConfirm={() => void collect()}
         onCancel={() => setSheet(null)}
       />
@@ -503,6 +518,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
         consequence="The runner you assigned is released and their slot comes back. Anything already collected cannot be cancelled — you would report the problem instead."
         confirmLabel="Cancel request"
         busy={busy}
+        disabled={blocked}
         onConfirm={() => void cancel()}
         onCancel={() => setSheet(null)}
       />
@@ -524,6 +540,7 @@ export function QuestDetail({ nav, questId }: { nav: Nav; questId: string }) {
           confirmLabel="Send this report"
           cancelLabel="Back"
           busy={busy}
+          disabled={blocked}
           onConfirm={() => void submitReport(reason.id)}
           onCancel={() => setSheet(null)}
         />

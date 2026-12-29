@@ -94,7 +94,7 @@ export class ApiError extends Error {
     this.status = init.status ?? null
     this.fields = init.fields ?? {}
     this.retryAfterSeconds = init.retryAfterSeconds ?? null
-    this.unconfirmed = this.kind === 'unconfirmed'
+    this.unconfirmed = this.kind === 'unconfirmed' || (this.status ?? 0) >= 500
   }
 
   /**

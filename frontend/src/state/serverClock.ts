@@ -33,7 +33,7 @@ export function serverNow(): number {
 export function secondsUntil(timestamp: string, from: number = serverNow()): number {
   const epoch = Date.parse(timestamp)
   if (Number.isNaN(epoch)) return 0
-  return Math.max(0, Math.round((epoch - from) / 1000))
+  return Math.max(0, Math.ceil((epoch - from) / 1000))
 }
 
 /**

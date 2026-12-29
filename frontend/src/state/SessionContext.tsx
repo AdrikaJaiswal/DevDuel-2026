@@ -1,16 +1,3 @@
-/**
- * Session.
- *
- * Owns the bootstrap: GET /auth/session runs on load whether or not anyone is
- * signed in, and the CSRF token it returns is the only copy the app keeps.
- * Nothing is written to localStorage, and no role is ever sent to the server.
- *
- * The contract splits two situations that look alike:
- *   - a failed login is a wrong username or password
- *   - a 401 on anything else means the session expired
- * The client keeps them apart; this file reacts only to the second.
- */
-
 import {
   createContext,
   useCallback,
@@ -24,7 +11,7 @@ import {
 import { ApiClient } from '../api/client'
 import { createEndpoints, type Endpoints } from '../api/endpoints'
 import { ApiError } from '../api/errors'
-import type { User } from '../api/types'
+import type { Session, User } from '../api/types'
 import { resetServerClock, syncServerClock } from './serverClock'
 
 interface SessionValue {
@@ -34,6 +21,7 @@ interface SessionValue {
   bootstrapError: string | null
   /** True when logout could not reach the server. Sensitive UI must hide. */
   logoutFailed: boolean
+  expired: boolean
   api: Endpoints
   client: ApiClient
   login: (username: string, password: string) => Promise<void>
@@ -47,89 +35,124 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [status, setStatus] = useState<'loading' | 'ready'>('loading')
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
+  const [expired, setExpired] = useState(false)
   const [logoutFailed, setLogoutFailed] = useState(false)
 
   // The transport needs to reach back into the session, and the session needs
   // the transport. A ref breaks that cycle without a stale closure.
-  const handlers = useRef<{ rebootstrap: () => void }>({ rebootstrap: () => {} })
-
-  const client = useMemo(
-    () =>
-      new ApiClient(
-        {
-          onServerTime: syncServerClock,
-          // An expired session is not an error to display: re-bootstrap.
-          onUnauthenticated: () => handlers.current.rebootstrap(),
-          onCsrfFailure: () => handlers.current.rebootstrap(),
-        },
-      ),
-    [],
-  )
-
+  const handlers = useRef<(expired: boolean) => void>(() => {})
+  const client = useMemo(() => new ApiClient({
+    onServerTime: syncServerClock,
+    onUnauthenticated: () => handlers.current(true),
+    onCsrfFailure: () => handlers.current(false),
+  }), [])
   const api = useMemo(() => createEndpoints(client), [client])
-  const inFlight = useRef(false)
+  const generation = useRef(0)
+  const checking = useRef(false)
+  const channel = useRef<BroadcastChannel | null>(null)
 
-  const bootstrap = useCallback(async () => {
-    if (inFlight.current) return
-    inFlight.current = true
-    try {
-      const session = await api.session()
-      client.adoptSession(session)
-      setUser(session.user)
-      setBootstrapError(null)
-    } catch (error) {
-      setBootstrapError(
-        error instanceof ApiError ? error.message : 'PINGO is unreachable right now.',
-      )
-    } finally {
-      inFlight.current = false
-      setStatus('ready')
+  const adopt = useCallback((session: Session) => {
+    if (!session.csrfToken || (session.user !== null && !session.user?.id)) {
+      throw new ApiError({ code: 'UNPARSEABLE', message: 'Unexpected session response.' })
     }
-  }, [api, client])
+    client.adoptSession(session)
+    if (session.user) setExpired(false)
+    setUser(session.user)
+    setBootstrapError(null)
+    setStatus('ready')
+  }, [client])
 
-  // Wiring a ref during render is a side effect, so it happens after commit.
-  // The transport only calls this from a network callback, which cannot beat
-  // the effect on the very first request.
-  useEffect(() => {
-    handlers.current.rebootstrap = () => {
-      client.reset()
-      resetServerClock()
-      setUser(null)
-      void bootstrap()
-    }
-  }, [client, bootstrap])
-
-  // Bootstrap once on mount, including for anonymous visitors.
-  useEffect(() => {
-    void bootstrap()
-  }, [bootstrap])
-
-  const login = useCallback(
-    async (username: string, password: string) => {
-      const session = await api.login({ username, password })
-      client.adoptSession(session)
-      setUser(session.user)
-      setLogoutFailed(false)
-      setBootstrapError(null)
-    },
-    [api, client],
-  )
-
-  const logout = useCallback(async () => {
-    try {
-      const session = await api.logout()
-      client.adoptSession(session)
-      setUser(null)
-      setLogoutFailed(false)
-    } catch {
-      // The server may not have revoked the session. Hide sensitive UI rather
-      // than pretending we are signed out, and offer a retry.
-      setLogoutFailed(true)
-    }
-    setUser(null)
+  const clear = useCallback(() => {
+    generation.current++
+    checking.current = false
     client.reset()
     resetServerClock()
-  }, [api, client])
+    setUser(null)
+    setStatus('loading')
+    window.history.replaceState(null, '', '/')
+  }, [client])
+
+  const bootstrap = useCallback(async () => {
+    if (checking.current) return
+    checking.current = true
+    const ticket = ++generation.current
+    try {
+      const session = await api.session()
+      if (ticket !== generation.current) return
+      adopt(session)
+      // Probe DB readiness only after the initial session handshake.
+      void api.health().catch((error: unknown) => {
+        if (ticket === generation.current && error instanceof ApiError && error.status === 503) {
+          setBootstrapError(error.message)
+        }
+      })
+    } catch (error) {
+      if (ticket !== generation.current) return
+      setBootstrapError(error instanceof ApiError ? error.message : 'PINGO is unreachable right now.')
+      setStatus('ready')
+    } finally {
+      if (ticket === generation.current) checking.current = false
+    }
+  }, [api, adopt])
+
+  useEffect(() => {
+    handlers.current = (invalid) => {
+      if (invalid) {
+        clear()
+        setExpired(true)
+      }
+      void bootstrap()
+    }
+    void bootstrap()
+    if (typeof BroadcastChannel === 'undefined') return
+    const updates = new BroadcastChannel('pingo.session')
+    channel.current = updates
+    updates.onmessage = () => handlers.current(true)
+    return () => {
+      updates.close()
+      channel.current = null
+    }
+  }, [bootstrap, clear])
+
+  const login = useCallback(async (username: string, password: string) => {
+    const ticket = ++generation.current
+    checking.current = false
+    try {
+      const session = await api.login({ username, password })
+      if (ticket !== generation.current) return
+      if (!session.user) throw new ApiError({ code: 'UNPARSEABLE', message: 'Sign-in unconfirmed.' })
+      adopt(session)
+      setLogoutFailed(false)
+      channel.current?.postMessage('changed')
+    } catch (cause) {
+      if (ticket === generation.current && cause instanceof ApiError && cause.unconfirmed) {
+        void bootstrap()
+      }
+      throw cause
+    }
+  }, [api, adopt, bootstrap])
+
+  const logout = useCallback(async () => {
+    const ticket = ++generation.current
+    checking.current = false
+    setStatus('loading')
+    setLogoutFailed(true)
+    try {
+      const session = await api.logout()
+      if (ticket !== generation.current) return
+      if (session.user !== null) throw new Error()
+      clear()
+      setExpired(false)
+      adopt(session)
+      setLogoutFailed(false)
+      channel.current?.postMessage('changed')
+    } catch {
+      if (ticket !== generation.current) return
+      clear()
+      setBootstrapError('Logout unconfirmed. Check your connection and retry before leaving this device.')
+      setStatus('ready')
+    }
+  }, [api, clear, adopt])
 
   const value = useMemo<SessionValue>(
     () => ({
@@ -137,13 +160,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       user,
       bootstrapError,
       logoutFailed,
+      expired,
       api,
       client,
       login,
       logout,
       refresh: bootstrap,
     }),
-    [status, user, bootstrapError, logoutFailed, api, client, login, logout, bootstrap],
+    [status, user, bootstrapError, logoutFailed, expired, api, client, login, logout, bootstrap],
   )
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

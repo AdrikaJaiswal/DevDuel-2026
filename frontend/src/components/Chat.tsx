@@ -15,37 +15,29 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { mergeNewest, sortOldest } from '../api/pages'
-import type { Message } from '../api/types'
+import { sortOldest } from '../api/pages'
+import { useFeed } from '../state/useFeed'
 import { ApiError } from '../api/errors'
 import { Button, Field, LiveRegion, TextInput } from './ui'
 import { formatAgo } from '../state/serverClock'
 import { useSession } from '../state/SessionContext'
 import { useNow } from '../state/useNow'
-import { usePolling } from '../state/usePolling'
+import { useRetry } from '../state/useRetry'
 
 /** The contract caps a message at 300 plain text characters. */
 const MAX_BODY = 300
 const POLL_INTERVAL_MS = 2000
 
-/**
- * A handover code is six digits and a phone number is seven or more. Four or
- * more digits in a row is one of those two, and neither belongs in chat.
- */
-const NUMERIC_RUN = /\d{4,}/
+// Mirror the server's common contact and code checks before sending.
+const NUMERIC_RUN = /\p{Nd}(?:[\s().+-]*\p{Nd}){3}|\p{Nd}(?:[^\p{L}\p{N}]*\p{Nd}){5}/u
+const CONTACT = /@|:\/\/|\b(?:tel|sms|mailto|whatsapp):|\b[\w-]+\.[a-z]{2,}\b/i
 
-/** Links, email addresses and anything that reads like a phone number. */
-const CONTACT = /(https?:\/\/|www\.|[\w.+-]+@[\w-]+\.[\w.]{2,}|\+\d[\d\s().-]{6,})/i
-
-/**
- * Client-side screen for what the server also rejects. This exists to save the
- * sender a round trip and to explain the rule, not to be the authority.
- */
 function rejection(body: string): string | null {
-  if (NUMERIC_RUN.test(body)) {
-    return 'No numbers here. A handover code belongs in the code exchange, not in chat.'
+  const normalized = body.normalize('NFKC')
+  if (NUMERIC_RUN.test(normalized)) {
+    return 'Keep codes out of chat. Use the handover screen in person.'
   }
-  if (CONTACT.test(body)) {
+  if (CONTACT.test(normalized)) {
     return 'No phone numbers, email addresses or links. This handover stays inside PINGO.'
   }
   return null
@@ -54,9 +46,11 @@ function rejection(body: string): string | null {
 export function Chat({
   questId,
   assignmentId,
+  onClosed,
 }: {
   questId: string
   assignmentId: string
+  onClosed: () => void
 }) {
   const { api, user } = useSession()
   const now = useNow()
@@ -64,34 +58,15 @@ export function Chat({
   // Two lists on purpose. `latest` is replaced by every poll; `older` is frozen
   // history the user asked for. Replacing one array with both would make a poll
   // throw away whatever older pages were open.
-  const [latest, setLatest] = useState<Message[]>([])
-  const [older, setOlder] = useState<Message[]>([])
-  const [cursor, setCursor] = useState<string | null>(null)
-  const [hasOlder, setHasOlder] = useState(false)
-
-  const [loadingOlder, setLoadingOlder] = useState(false)
-  const [historyError, setHistoryError] = useState<string | null>(null)
-
+  const retry = useRetry()
+  const feed = useFeed((before) => api.messages(questId, assignmentId, before), POLL_INTERVAL_MS, onClosed)
+  const { polling, loadingOlder, loadOlder } = feed
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [announcement, setAnnouncement] = useState('')
 
-  const loadLatest = useCallback(async () => {
-    const page = await api.messages(questId, assignmentId)
-    setLatest(page.items)
-    setCursor(page.next)
-    setHasOlder(page.next !== null)
-  }, [api, questId, assignmentId])
-
-  const polling = usePolling(loadLatest, { intervalMs: POLL_INTERVAL_MS })
-
-  const visible = useMemo(
-    () => sortOldest(mergeNewest(older, latest)),
-    [older, latest],
-  )
-
-  // --- scroll -------------------------------------------------------------
+  const visible = useMemo(() => sortOldest(feed.items), [feed.items])
 
   const listRef = useRef<HTMLDivElement>(null)
   /** Follow the conversation only while the reader is already at the bottom. */
@@ -111,27 +86,8 @@ export function Chat({
 
   // --- history ------------------------------------------------------------
 
-  const loadOlder = async () => {
-    if (!cursor || loadingOlder) return
-    setLoadingOlder(true)
-    setHistoryError(null)
-    try {
-      const page = await api.messages(questId, assignmentId, cursor)
-      setOlder((current) => mergeNewest(current, page.items))
-      setCursor(page.next)
-      setHasOlder(page.next !== null)
-    } catch (cause) {
-      setHistoryError(
-        cause instanceof ApiError ? cause.message : 'Older messages did not load.',
-      )
-    } finally {
-      setLoadingOlder(false)
-    }
-  }
-
-  // --- sending ------------------------------------------------------------
-
   const send = async () => {
+    if (sending || retry.seconds || !polling.isOnline || feed.closed) return
     const body = draft.trim()
     if (body.length === 0) {
       setSendError('Write something first.')
@@ -154,20 +110,24 @@ export function Chat({
       // this resolves, and then the poll reconciles against it.
       const message = await api.sendMessage(questId, { assignmentId, body })
       setDraft('')
-      setLatest((current) => mergeNewest(current, [message]))
+      feed.merge([message])
+      stickToBottom.current = true
       setAnnouncement('Message sent.')
       polling.refresh()
     } catch (cause) {
+      retry.record(cause)
+      if (cause instanceof ApiError && [403, 404, 409, 410].includes(cause.status ?? 0)) onClosed()
       setSendError(
         cause instanceof ApiError
-          ? cause.message
-          : 'That message was not sent. Nothing was saved.',
+          ? cause.fields.body ?? cause.message
+          : 'Message unconfirmed. Check the conversation before retrying.',
       )
     } finally {
       setSending(false)
     }
   }
 
+  if (feed.closed) return <p role="status">This conversation has closed.</p>
   const remaining = MAX_BODY - draft.trim().length
   const offline = !polling.isOnline
 
@@ -190,20 +150,20 @@ export function Chat({
         </p>
       ) : null}
 
-      {hasOlder ? (
-        <Button variant="ghost" busy={loadingOlder} onClick={() => void loadOlder()}>
+      {feed.next ? (
+        <Button variant="ghost" busy={loadingOlder} disabled={offline} onClick={() => void loadOlder()}>
           {loadingOlder ? 'Loading…' : 'Load older messages'}
         </Button>
       ) : null}
 
-      {historyError ? (
+      {feed.olderError ? (
         <p className="field__error" role="alert">
-          {historyError}
+          Could not load older messages. Try again.
         </p>
       ) : null}
 
       <div className="panel chat__list" ref={listRef} onScroll={onScroll} tabIndex={0}>
-        {visible.length === 0 ? (
+        {!feed.ready ? <p>Checking messages…</p> : visible.length === 0 ? (
           <p className="muted">
             No messages yet. Say where you will be — nothing more is needed to find each other.
           </p>
@@ -227,14 +187,16 @@ export function Chat({
       <Field
         label="Message"
         error={sendError}
-        hint={`Plain text only, up to ${MAX_BODY} characters. Never post codes, numbers or contact details.`}
+        hint="Use plain text. Keep codes and contact details private."
       >
         {({ inputId, hintId, errorId }) => (
           <TextInput
             id={inputId}
             value={draft}
+            autoComplete="off"
+            disabled={sending}
             maxLength={MAX_BODY}
-            placeholder="At the main gate, next to the lockers"
+            placeholder="Meet by the gate"
             invalid={Boolean(sendError)}
             aria-describedby={[hintId, errorId].filter(Boolean).join(' ') || undefined}
             onChange={(event) => {
@@ -252,12 +214,11 @@ export function Chat({
       </Field>
 
       <p className="faint">
-        {remaining} characters left. Anyone who is not part of this handover cannot read this,
-        and it closes when the handover ends.
+        {remaining} characters left · Chat closes at handover.
       </p>
 
-      <Button variant="primary" busy={sending} disabled={offline || remaining < 0} onClick={() => void send()}>
-        {sending ? 'Sending…' : 'Send'}
+      <Button variant="primary" busy={sending} disabled={offline || !!retry.seconds || remaining < 0 || !draft.trim()} onClick={() => void send()}>
+        {retry.seconds ? `Retry in ${retry.seconds}s` : sending ? 'Sending…' : 'Send'}
       </Button>
 
     </div>

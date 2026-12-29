@@ -88,10 +88,11 @@ export function QuestCard({
               )}
             </p>
           ) : null}
-          {actions ? <div className="stack stack--tight">{actions}</div> : null}
+          {quest.status === 'HELD' && <p className="muted">Reserved temporarily. The runner still needs to accept.</p>}
         </>
       )}
 
+      {actions ? <div className="stack stack--tight">{actions}</div> : null}
       {onOpen ? (
         <button type="button" className="button button--ghost" onClick={onOpen}>
           Open details

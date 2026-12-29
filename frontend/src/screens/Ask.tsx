@@ -10,25 +10,29 @@
  * temporary reservation, not a runner accepting anything.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import roleLogo from '../assets/pingr.svg'
+import { useCallback, useRef, useState } from 'react'
 import { ApiError } from '../api/errors'
 import type { QuestSize, Run } from '../api/types'
 import { Banner, Button, Checkbox, Field, Select, TextInput } from '../components/ui'
 import { useLocations } from '../state/LocationsContext'
 import { useSession } from '../state/SessionContext'
-import { useNow } from '../state/useNow'
+import { usePolling } from '../state/usePolling'
+import { useRetry } from '../state/useRetry'
 import type { Nav } from '../state/useNav'
 
 export const PARCEL_REF_PATTERN = /^PKG-[A-Z0-9]{4,12}$/
 
 export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | undefined }) {
   const { api, user } = useSession()
-  const { locations, loading: locationsLoading, byId, refresh: refreshLocations } = useLocations()
-  const now = useNow()
+  const { locations, loading: locationsLoading, error: locationError, byId, refresh: refreshLocations } = useLocations()
+  const retry = useRetry()
 
   const [locationId, setLocationId] = useState('')
   const [runs, setRuns] = useState<Run[]>([])
-  const [runsLoading, setRunsLoading] = useState(false)
+  const currentLocation = useRef('')
+  const [loadedFor, setLoadedFor] = useState('')
+  const runsLoading = locationId !== loadedFor
   const [runsError, setRunsError] = useState<string | null>(null)
   const [runId, setRunId] = useState<string | undefined>(initialRunId)
 
@@ -43,40 +47,31 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
   const [full, setFull] = useState(false)
 
   const loadRuns = useCallback(async () => {
-    if (!locationId) {
-      setRuns([])
-      return
-    }
-    setRunsLoading(true)
     try {
       const next = await api.runsFor(locationId)
+      if (currentLocation.current !== locationId) return
       setRuns(next)
       setRunsError(null)
-      // The server decides availability. If the picked run is no longer there,
-      // say so instead of quietly switching the user's intent.
-      setRunId((current) =>
-        current && next.some((run) => run.id === current) ? current : undefined,
-      )
+      setLoadedFor(locationId)
     } catch (cause) {
-      setRuns([])
-      setRunsError(
-        cause instanceof ApiError ? cause.message : 'Could not load runs for that location.',
-      )
-    } finally {
-      setRunsLoading(false)
+      if (currentLocation.current !== locationId) return
+      setRunsError(cause instanceof ApiError ? cause.message : 'Could not load runs.')
+      setLoadedFor(locationId)
+      throw cause
     }
   }, [api, locationId])
-
-  useEffect(() => {
-    void loadRuns()
-  }, [loadRuns])
+  const polling = usePolling(loadRuns, {
+    intervalMs: 5000, enabled: Boolean(locationId), resource: locationId,
+  })
 
   const normalizedRef = parcelRef.trim().toUpperCase()
   const refValid = PARCEL_REF_PATTERN.test(normalizedRef)
   const targetRun = runId ? runs.find((run) => run.id === runId) : undefined
   const canSubmit =
-    Boolean(locationId) && refValid && prepaid && authorized && !busy
+    byId.has(locationId) && refValid && prepaid && authorized && !busy && polling.isOnline &&
+    !retry.seconds && !runsLoading && (!runId || (Boolean(targetRun) && !runsError))
 
+  const openDetails = nav.replace ?? nav.go
   const submit = async () => {
     if (!canSubmit) return
     setBusy(true)
@@ -95,24 +90,23 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
         ...(runId ? { runId } : {}),
       })
       refreshLocations()
-      nav.go({ name: 'quest', questId: quest.id })
+      openDetails({ name: 'quest', questId: quest.id })
     } catch (cause) {
       if (cause instanceof ApiError) {
-        setError(cause.message)
+        retry.record(cause)
+        setError(cause.code === 'FULL' ? null : cause.message)
         setFieldErrors(cause.fields)
         if (cause.code === 'FULL') {
           // Never silently create an open request in place of the targeted one.
           setFull(true)
           setRunId(undefined)
-          void loadRuns()
-          refreshLocations()
         }
-        if (cause.code === 'EXPIRED' || cause.code === 'CODE_EXPIRED') {
-          void loadRuns()
+        if (cause.status === 409 || cause.status === 410) {
+          await polling.refresh()
           refreshLocations()
         }
       } else {
-        setError('That request was not created. Nothing was saved.')
+        setError('Request unconfirmed. Check your parcels before retrying.')
       }
     } finally {
       setBusy(false)
@@ -122,12 +116,13 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
   return (
     <div className="app">
       <header className="app__header">
-        <Button variant="ghost" onClick={nav.back}>
+        <Button variant="ghost" disabled={busy} onClick={nav.back}>
           ← Back
         </Button>
         <span className="alias">{user?.alias}</span>
       </header>
 
+      <img src={roleLogo} alt="PINGR" className="role-logo" />
       <h1>Request pickup</h1>
 
       <form
@@ -142,9 +137,15 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
             <Select
               id={inputId}
               value={locationId}
-              disabled={locationsLoading}
+              disabled={locationsLoading || busy}
               onChange={(event) => {
+                currentLocation.current = event.target.value
                 setLocationId(event.target.value)
+                setLoadedFor('')
+                setRuns([])
+                setRunsError(null)
+                setFull(false)
+                setError(null)
                 setRunId(undefined)
               }}
             >
@@ -170,11 +171,15 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
               <Select
                 id={inputId}
                 value={runId ?? ''}
-                disabled={runsLoading}
+                disabled={runsLoading || busy}
                 aria-describedby={hintId}
-                onChange={(event) => setRunId(event.target.value || undefined)}
+                onChange={(event) => {
+                  setFull(false)
+                  setRunId(event.target.value || undefined)
+                }}
               >
                 <option value="">Open request — any runner</option>
+                {runId && !targetRun && <option value={runId} disabled>Run unavailable</option>}
                 {runs.map((run) => (
                   <option key={run.id} value={run.id}>
                     {run.runner.alias} — {run.available} of {run.capacity} free
@@ -185,10 +190,16 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
           </Field>
         ) : null}
 
+        {locationError && <Banner tone="error" title={locationError} />}
+        {runId && !targetRun && !runsLoading && (
+          <Banner tone="warn" title="This run is no longer available">
+            Choose another runner or select an open request.
+          </Banner>
+        )}
         {runsError ? (
           <Banner tone="error" title="Runs did not load">
             {runsError}{' '}
-            <Button variant="ghost" onClick={() => void loadRuns()}>
+            <Button variant="ghost" onClick={polling.refresh}>
               Retry
             </Button>
           </Banner>
@@ -212,6 +223,7 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
             <Select
               id={inputId}
               value={size}
+              disabled={busy}
               onChange={(event) => setSize(event.target.value as QuestSize)}
             >
               <option value="SMALL">SMALL</option>
@@ -234,6 +246,7 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
             <TextInput
               id={inputId}
               value={parcelRef}
+              disabled={busy}
               inputMode="text"
               autoCapitalize="characters"
               spellCheck={false}
@@ -249,11 +262,13 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
 
         <Checkbox
           label="This parcel is prepaid. PINGO never handles cash on delivery."
+          disabled={busy}
           checked={prepaid}
           onChange={setPrepaid}
         />
         <Checkbox
           label="I am authorised to hand this parcel over to a student courier."
+          disabled={busy}
           checked={authorized}
           onChange={setAuthorized}
         />
@@ -266,7 +281,7 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
         ) : null}
 
         <Button variant="primary" type="submit" block busy={busy} disabled={!canSubmit}>
-          {busy
+          {retry.seconds ? `Retry in ${retry.seconds}s` : busy
             ? 'Sending…'
             : targetRun
               ? 'Reserve a slot and request pickup'
@@ -274,13 +289,13 @@ export function Ask({ nav, initialRunId }: { nav: Nav; initialRunId?: string | u
         </Button>
 
         <p className="faint">
-          Posted at {byId.get(locationId)?.name ?? 'the chosen location'}
+          Pickup at {byId.get(locationId)?.name ?? 'the chosen location'}
           {targetRun ? ` on ${targetRun.runner.alias}'s route` : ''}. Changing a request means
           cancelling it and posting a new one — there is no edit.
         </p>
       </form>
 
-      <p className="faint">Checked {new Date(now).toLocaleTimeString()}.</p>
+
     </div>
   )
 }

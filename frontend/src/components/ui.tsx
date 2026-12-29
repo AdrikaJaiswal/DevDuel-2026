@@ -261,6 +261,7 @@ export function ConfirmSheet({
   confirmLabel,
   cancelLabel = 'Keep it',
   busy = false,
+  disabled = false,
   onConfirm,
   onCancel,
 }: {
@@ -270,6 +271,7 @@ export function ConfirmSheet({
   confirmLabel: string
   cancelLabel?: string
   busy?: boolean
+  disabled?: boolean
   onConfirm: () => void
   onCancel: () => void
 }) {
@@ -292,7 +294,7 @@ export function ConfirmSheet({
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault()
-        onCancel()
+        if (!busy) onCancel()
       }}
     >
       <div className="sheet__inner">
@@ -302,7 +304,7 @@ export function ConfirmSheet({
           <Button variant="ghost" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </Button>
-          <Button variant="danger" onClick={onConfirm} busy={busy}>
+          <Button variant="danger" onClick={onConfirm} busy={busy} disabled={disabled}>
             {confirmLabel}
           </Button>
         </div>

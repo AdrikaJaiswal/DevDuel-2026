@@ -10,6 +10,7 @@
  * history tab says what actually happened.
  */
 
+import roleLogo from '../assets/pingr.svg'
 import { useCallback, useState } from 'react'
 import { ApiError } from '../api/errors'
 import type { Quest, QuestStatus } from '../api/types'
@@ -54,6 +55,11 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
     const merged = new Map<string, Quest>()
     for (const quest of [...asRequester, ...asRunner]) merged.set(quest.id, quest)
     setQuests([...merged.values()])
+    setCancelTarget((target) => {
+      if (!target) return null
+      const current = merged.get(target.id)
+      return current && current.status === target.status && !current.onHold ? current : null
+    })
     setError(null)
     setLoading(false)
   }, [api])
@@ -71,12 +77,12 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
       await api.cancel(cancelTarget.id)
       setNotice('Cancelled. The runner assignment is closed.')
       setCancelTarget(null)
-      void load()
+      await polling.refresh()
       refreshLocations()
     } catch (cause) {
       setNotice(cause instanceof ApiError ? cause.message : 'That cancellation did not apply.')
       setCancelTarget(null)
-      void load()
+      await polling.refresh()
     } finally {
       setBusy(false)
     }
@@ -91,13 +97,17 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
       perspective={perspective}
       actions={
         <>
-          <Button variant="ghost" onClick={() => nav.go({ name: 'quest', questId: quest.id })}>
-            Open details
+          <Button variant="ghost" onClick={() =>
+            quest.status === 'HELD' && perspective === 'runner' && quest.runId
+              ? nav.go({ name: 'run', runId: quest.runId })
+              : nav.go({ name: 'quest', questId: quest.id })
+          }>
+            {quest.status === 'HELD' && perspective === 'runner' ? 'Open run' : 'Open details'}
           </Button>
           {perspective === 'requester' &&
-          quest.status !== 'COLLECTED' &&
+          ['PENDING', 'HELD', 'ACCEPTED'].includes(quest.status) &&
           !quest.onHold ? (
-            <Button variant="danger" onClick={() => setCancelTarget(quest)}>
+            <Button variant="danger" disabled={!polling.isOnline || polling.hasError || busy} onClick={() => setCancelTarget(quest)}>
               Cancel request
             </Button>
           ) : null}
@@ -114,6 +124,7 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
         </Button>
       </header>
 
+      <img src={roleLogo} alt="PINGR" className="role-logo" />
       <h1>Your parcels</h1>
 
       <div className="row" role="tablist" aria-label="Parcel lists">
@@ -130,7 +141,7 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
         ))}
       </div>
 
-      {loading ? <Spinner label="Loading parcels" /> : null}
+      {loading && !polling.hasError ? <Spinner label="Loading parcels" /> : null}
 
       {error || polling.hasError ? (
         <Banner tone="error" title="Could not refresh">
@@ -142,7 +153,7 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
       ) : null}
 
       {notice ? (
-        <Banner tone="info" title="Updated">
+        <Banner tone="info" title="Cancellation">
           {notice}
         </Banner>
       ) : null}
@@ -160,7 +171,7 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
 
           <hr className="rule" />
 
-          <h2>You are carrying</h2>
+          <h2>Reserved for your runs</h2>
           {asRunner.length === 0 ? (
             <EmptyState title="Nothing is held or waiting on your runs.">
               <Button variant="ghost" onClick={() => nav.go({ name: 'runs' })}>
@@ -207,6 +218,7 @@ export function Quests({ nav, tab }: { nav: Nav; tab: QuestTab }) {
         consequence="The runner you assigned is released and their slot comes back. If the parcel has already been collected you cannot cancel — you would have to report the problem instead."
         confirmLabel="Cancel request"
         busy={busy}
+        disabled={!polling.isOnline || polling.hasError}
         onConfirm={() => void cancel()}
         onCancel={() => setCancelTarget(null)}
       />

@@ -127,6 +127,10 @@ LOGGING = {
 }
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
+FRONTEND_DIR = BASE_DIR.parent / "frontend" / "dist"
+# Keep the HTML shell outside /static/. Only built, versioned assets are public.
+if (FRONTEND_DIR / "assets").is_dir():
+    STATICFILES_DIRS = [("pingo/assets", FRONTEND_DIR / "assets")]
 # Fresh development and CI checkouts use Django's static file finders.
 # Only production builds run collectstatic and have a hashed manifest.
 if not DEBUG:

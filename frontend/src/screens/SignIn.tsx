@@ -10,13 +10,19 @@
  * try again.
  */
 
+import { Starfield } from '../components/Starfield'
+import pingo from '../assets/pingo.svg'
 import { useState } from 'react'
 import { ApiError } from '../api/errors'
 import { Button, Field, TextInput } from '../components/ui'
+import { useRetry } from '../state/useRetry'
+import { useOnline } from '../state/usePolling'
 import { useSession } from '../state/SessionContext'
 
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
-  const { login } = useSession()
+  const { login, expired } = useSession()
+  const online = useOnline()
+  const retry = useRetry()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -24,6 +30,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
 
   const submit = async () => {
+    if (!online || busy || retry.seconds) return
     if (!username.trim() || !password) {
       setError('Enter both a username and a password.')
       return
@@ -36,26 +43,28 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
       onSignedIn()
     } catch (cause) {
       if (cause instanceof ApiError) {
+        retry.record(cause)
         setError(cause.message)
         setFieldErrors(cause.fields)
       } else {
-        setError('Sign-in did not complete. Nothing was saved.')
+        setError('Sign-in could not be confirmed.')
       }
     } finally {
+      setPassword('')
       setBusy(false)
     }
   }
 
   return (
-    <div className="app">
-      <header className="app__header">
-        <span className="logo">P!NGO</span>
-      </header>
+    <div className="app signin">
+      <Starfield />
+      <img className="wordmark" src={pingo} alt="PINGO" />
 
       <h1>Sign in</h1>
+      {expired && <p role="alert">Your session ended. Sign in to continue.</p>}
 
       <form
-        className="stack"
+        className="stack terminal"
         onSubmit={(event) => {
           event.preventDefault()
           void submit()
@@ -64,7 +73,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         <Field
           label="Username"
           error={fieldErrors.username}
-          hint="One of the seeded demo students."
+          hint="Enter your demo username."
         >
           {({ inputId, hintId, errorId }) => (
             <TextInput
@@ -103,15 +112,14 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           </p>
         ) : null}
 
-        <Button variant="primary" type="submit" block busy={busy}>
-          {busy ? 'Signing in…' : 'Sign in'}
+        {!online && <p role="alert">Offline. Reconnect to sign in.</p>}
+        <Button variant="primary" type="submit" block busy={busy} disabled={!online || !!retry.seconds}>
+          {retry.seconds ? `Retry in ${retry.seconds}s` : busy ? 'Signing in…' : 'Sign in'}
         </Button>
       </form>
 
       <p className="faint">
-        Demo accounts: requester_1, requester_2, runner_1, runner_2. Passwords are in the
-        team&apos;s private file, never in this app. Either role is available to every
-        account — switching views never changes who you are signed in as.
+        Use your demo account. You can request or collect parcels with the same login.
       </p>
     </div>
   )

@@ -15,12 +15,13 @@
  */
 
 import { ApiError, isApiErrorCode, type ApiErrorCode } from './errors'
-import type { Envelope, ErrorEnvelope, Session } from './types'
+import type { Session } from './types'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 
 export interface RequestOptions {
   signal?: AbortSignal
+  validate?: (data: unknown) => boolean
   /** Query parameters. Only keys the endpoint declares. */
   query?: Record<string, string | number | undefined>
   /**
@@ -44,29 +45,29 @@ type FetchLike = (input: string, init: RequestInit) => Promise<Response>
 
 interface RegistryEntry {
   key: string
-  fingerprint: string
+  expires: number
+  pending?: Promise<unknown>
 }
 
 function newUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
-  }
-  // Fallback for test environments without crypto.randomUUID.
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0
-    const v = c === 'x' ? r : (r & 0x3) | 0x8
-    return v.toString(16)
-  })
+  if (crypto.randomUUID) return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  return Array.from(bytes, (byte, i) =>
+    ([4, 6, 8, 10].includes(i) ? '-' : '') + byte.toString(16).padStart(2, '0'),
+  ).join('')
 }
 
-/** Order-independent so a key survives a retry that rebuilt the object. */
-function fingerprint(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
-  if (Array.isArray(value)) return `[${value.map(fingerprint).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b))
-  return `{${entries.map(([k, v]) => `${k}:${fingerprint(v)}`).join(',')}}`
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+// Match retries independent of object key order. Snapshot the actual wire body.
+function canonical(value: object): string {
+  return JSON.stringify(value, (_, child: unknown) =>
+    isRecord(child) ? Object.fromEntries(Object.entries(child).sort(([a], [b]) => a.localeCompare(b))) : child,
+  )
 }
 
 function buildQuery(query: RequestOptions['query']): string {
@@ -87,225 +88,177 @@ function parseRetryAfter(header: string | null): number | null {
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : null
 }
 
-function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
-  if (!a) return b
-  if (!b) return a
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any([a, b])
-  // Older runtimes: a single signal is better than none.
-  return a
+function unreadable(status: number): ApiError {
+  return new ApiError({
+    code: 'UNPARSEABLE',
+    status,
+    message: 'Unexpected response. Refresh to check what happened.',
+  })
 }
 
 export class ApiClient {
   #csrfToken: string | null = null
   #userId: string | null = null
-  /** intent registry, scoped to user + method + path as the contract requires. */
+  #epoch = 0
+  #requests = new Set<AbortController>()
   #writes = new Map<string, RegistryEntry>()
-  #inFlight = new Map<string, Promise<unknown>>()
+  #retryAt = new Map<string, number>()
   #hooks: ClientHooks
+  #fetch: FetchLike
 
   constructor(hooks: ClientHooks = {}, fetchImpl?: FetchLike) {
     this.#hooks = hooks
     this.#fetch = fetchImpl ?? ((input, init) => fetch(input, init))
   }
 
-  #fetch: FetchLike
-
-  // --- session state ------------------------------------------------------
-
   get csrfToken(): string | null {
     return this.#csrfToken
   }
 
-  /**
-   * Adopt the bootstrap session. Called once on load and again after every
-   * login and logout, which is when the token must be replaced. Nothing here
-   * touches localStorage: credentials live in the server-managed cookie and the
-   * token lives in this closure.
-   */
   adoptSession(session: Session): void {
+    const id = session.user?.id ?? null
+    if (!id || id !== this.#userId) this.reset()
     this.#csrfToken = session.csrfToken
-    this.#userId = session.user?.id ?? null
-    // A different account invalidates the previous account's write intents.
-    this.#writes.clear()
-    this.#inFlight.clear()
+    this.#userId = id
   }
 
-  /** Drop all private transport state. Used on logout and account change. */
   reset(): void {
+    this.#epoch++
+    for (const request of this.#requests) request.abort()
+    this.#requests.clear()
     this.#csrfToken = null
     this.#userId = null
     this.#writes.clear()
-    this.#inFlight.clear()
+    this.#retryAt.clear()
   }
 
-  // --- reading ------------------------------------------------------------
+  #assertCurrent(epoch: number): void {
+    if (epoch !== this.#epoch) {
+      throw new ApiError({ code: 'LOGIN_REQUIRED', message: 'Your session has changed.' })
+    }
+  }
+
+  #checkRate(route: string): void {
+    const wait = (this.#retryAt.get(route) ?? 0) - Date.now()
+    if (wait > 0) {
+      const seconds = Math.ceil(wait / 1000)
+      throw new ApiError({ code: 'LIMITED', status: 429, retryAfterSeconds: seconds,
+        message: `Try again in ${seconds} seconds.` })
+    }
+  }
 
   async get<T>(path: string, options: RequestOptions = {}): Promise<T> {
-    return this.#request<T>('GET', path, undefined, options)
+    this.#checkRate('GET' + path)
+    return this.#execute<T>(path, options)
   }
 
-  // --- writing ------------------------------------------------------------
-
-  /**
-   * `body` is required, including for actions with no payload: pass {}. The
-   * server rejects unknown fields and expects an explicit JSON object.
-   */
   async post<T>(path: string, body: object, options: RequestOptions = {}): Promise<T> {
-    if (!options.intent) {
-      throw new ApiError({
-        code: 'UNKNOWN',
-        message: 'A write needs a stable intent name for its Idempotency-Key.',
-      })
+    const auth = path === '/auth/login' || path === '/auth/logout'
+    if (!auth && !options.intent) {
+      throw new ApiError({ code: 'UNKNOWN', message: 'A write needs an intent for its Idempotency-Key.' })
     }
-    return this.#request<T>('POST', path, body, options)
-  }
-
-  // --- internals ----------------------------------------------------------
-
-  async #request<T>(
-    method: 'GET' | 'POST',
-    path: string,
-    body: object | undefined,
-    options: RequestOptions,
-  ): Promise<T> {
-    const url = `/api/v1${path}${buildQuery(options.query)}`
-    const isWrite = method === 'POST'
-    const registryId = isWrite
-      ? `${this.#userId ?? 'anon'}|${method}|${path}|${options.intent}`
-      : ''
-
-    let idempotencyKey: string | undefined
-    if (isWrite) {
-      const existing = this.#writes.get(registryId)
-      const nextFingerprint = fingerprint(body)
-      if (existing && existing.fingerprint === nextFingerprint) {
-        // Same deliberate intent, same payload: an uncertain retry reuses the key.
-        idempotencyKey = existing.key
-      } else {
-        if (existing) {
-          // The intent changed. A new intent earns a new key; reusing the old
-          // one would collide as KEY_REUSED.
-          this.#writes.delete(registryId)
-        }
-        idempotencyKey = newUuid()
-        this.#writes.set(registryId, { key: idempotencyKey, fingerprint: nextFingerprint })
-      }
-
-      // A second tap on the same intent waits for the first rather than
-      // spending twice. The screens also disable their buttons while busy, so
-      // this is a backstop, not the primary guard.
-      const alreadyRunning = this.#inFlight.get(registryId)
-      if (alreadyRunning) return alreadyRunning as Promise<T>
+    if (!this.#csrfToken) {
+      throw new ApiError({ code: 'CSRF', message: 'Refresh your session first.' })
     }
-
-    const exec = this.#execute<T>(method, path, url, body, options, idempotencyKey, registryId)
-
-    if (isWrite) {
-      const tracked = exec.finally(() => {
-        this.#inFlight.delete(registryId)
-      })
-      this.#inFlight.set(registryId, tracked)
-      return tracked
+    if (navigator.onLine === false) {
+      throw new ApiError({ code: 'NETWORK', message: 'You are offline. Reconnect before trying again.' })
     }
+    this.#checkRate('POST' + path)
+    if (auth) return this.#execute<T>(path, options, JSON.stringify(body))
 
-    return exec
-  }
-
-  async #execute<T>(
-    method: 'GET' | 'POST',
-    path: string,
-    url: string,
-    body: object | undefined,
-    options: RequestOptions,
-    idempotencyKey: string | undefined,
-    registryId: string,
-  ): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' }
-
-    if (method === 'POST') {
-      headers['Content-Type'] = 'application/json'
-      // Every POST carries CSRF, including login. There is no token yet on the
-      // very first anonymous bootstrap, which the server accepts for that route.
-      if (this.#csrfToken) headers['X-CSRFToken'] = this.#csrfToken
-      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
+    const epoch = this.#epoch
+    const wire = canonical(body)
+    // Never keep plaintext receipt digits in the retry registry.
+    const fingerprint = path.endsWith('/verify')
+      ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(wire))))
+      : wire
+    this.#assertCurrent(epoch)
+    const id = JSON.stringify([this.#userId, path, options.intent, fingerprint])
+    for (const [name, entry] of this.#writes) {
+      if (!entry.pending && entry.expires <= Date.now()) this.#writes.delete(name)
     }
-
-    const timeout =
-      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
-        : undefined
-    const init: RequestInit = {
-      method,
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-    }
-    const signal = combineSignals(options.signal, timeout)
-    // Only set the signal when there is one: RequestInit allows null, not undefined.
-    if (signal) init.signal = signal
-    if (body !== undefined) init.body = JSON.stringify(body)
-
-    let response: Response
+    const entry = this.#writes.get(id) ?? { key: newUuid(), expires: Date.now() + 86_400_000 }
+    if (entry.pending) return entry.pending as Promise<T>
+    this.#writes.set(id, entry)
+    const pending = this.#execute<T>(path, options, wire, entry.key)
+    entry.pending = pending
+    let resolved = false
     try {
-      response = await this.#fetch(url, init)
-    } catch {
-      // No response at all. The write may well have landed, so this is
-      // deliberately vague: the reason never reaches the screen or a log.
-      throw new ApiError({
-        code: 'NETWORK',
-        message: 'Could not reach PINGO. Nothing has been confirmed.',
-      })
+      const result = await pending
+      resolved = true
+      return result
+    } catch (error) {
+      resolved = error instanceof ApiError && error.definitive && error.code !== 'CSRF'
+      throw error
+    } finally {
+      if (this.#writes.get(id) === entry) {
+        delete entry.pending
+        if (resolved) this.#writes.delete(id)
+      }
     }
+  }
 
+  async #execute<T>(path: string, options: RequestOptions, body?: string, key?: string): Promise<T> {
+    const method = body === undefined ? 'GET' : 'POST'
+    const route = method + path
+    const epoch = this.#epoch
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      if (this.#csrfToken) headers['X-CSRFToken'] = this.#csrfToken
+      if (key) headers['Idempotency-Key'] = key
+    }
+    const controller = new AbortController()
+    this.#requests.add(controller)
+    const abort = () => controller.abort()
+    const timer = setTimeout(abort, DEFAULT_TIMEOUT_MS)
+    options.signal?.addEventListener('abort', abort, { once: true })
+    let response: Response
     let payload: unknown
     try {
-      payload = await response.json()
+      if (options.signal?.aborted) throw new Error()
+      response = await this.#fetch(`/api/v1${path}${buildQuery(options.query)}`, {
+        method, headers, credentials: 'include', cache: 'no-store', signal: controller.signal,
+        ...(body === undefined ? {} : { body }),
+      })
+      payload = await response.json().catch(() => null)
+      if (controller.signal.aborted) throw new Error()
     } catch {
-      // Unparseable body: treat identically to no response.
-      throw new ApiError({
-        code: 'UNPARSEABLE',
-        message: 'PINGO returned something unreadable. Nothing has been confirmed.',
-        status: response.status,
-      })
+      this.#assertCurrent(epoch)
+      throw new ApiError({ code: 'NETWORK', message: controller.signal.aborted
+        ? 'Request timed out or was cancelled. Check the latest state before retrying.'
+        : 'Could not reach PINGO. Nothing has been confirmed.' })
+    } finally {
+      this.#requests.delete(controller)
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', abort)
     }
-
+    this.#assertCurrent(epoch)
+    const envelope = isRecord(payload) ? payload : {}
+    const validTime = typeof envelope.serverTime === 'string' && Number.isFinite(Date.parse(envelope.serverTime))
+    if (validTime) this.#hooks.onServerTime?.(String(envelope.serverTime))
     if (!response.ok) {
-      const envelope = payload as Partial<ErrorEnvelope> | undefined
-      const raw = envelope?.error
-      const code: ApiErrorCode =
-        raw && isApiErrorCode(raw.code) ? raw.code : 'UNKNOWN'
-      const error = new ApiError({
-        code,
-        message: raw?.message ?? 'PINGO could not complete that action.',
-        status: response.status,
-        fields: raw?.fields ?? {},
-        retryAfterSeconds: parseRetryAfter(response.headers.get('Retry-After')),
-      })
-
-      // Auth routes answer their own 401/403. A failed login is a wrong
-      // password, not an expired session, and must not clear the app.
-      const authRoute = path.startsWith('/auth/')
-      if (!authRoute) {
-        if (response.status === 401) this.#hooks.onUnauthenticated?.()
-        if (response.status === 403 && raw?.code === 'CSRF') this.#hooks.onCsrfFailure?.()
-      }
-      // A definitive answer resolves the intent, so the next deliberate attempt
-      // mints a fresh key. An unconfirmed one keeps it for a like-for-like retry.
-      if (error.definitive) this.#writes.delete(registryId)
-      throw error
-    }
-
-    const envelope = payload as Partial<Envelope<T>> | undefined
-    if (!envelope || !('data' in envelope) || !('serverTime' in envelope)) {
+      const raw = isRecord(envelope.error) ? envelope.error : {}
+      const code: ApiErrorCode = isApiErrorCode(raw.code) ? raw.code : 'UNKNOWN'
+      const retry = parseRetryAfter(response.headers.get('Retry-After'))
+      if (retry) this.#retryAt.set(route, Date.now() + retry * 1000)
+      const publicRoute = ['/auth/session', '/auth/login', '/health'].includes(path)
+      if (response.status === 401 && !publicRoute) this.#hooks.onUnauthenticated?.()
+      if (method === 'POST' && response.status === 403 && code === 'CSRF') this.#hooks.onCsrfFailure?.()
+      const fields = isRecord(raw.fields)
+        ? Object.fromEntries(Object.entries(raw.fields).filter((pair): pair is [string, string] => typeof pair[1] === 'string'))
+        : {}
       throw new ApiError({
-        code: 'UNPARSEABLE',
-        message: 'PINGO returned an unexpected shape. Nothing has been confirmed.',
-        status: response.status,
+        code, status: response.status, fields, retryAfterSeconds: retry,
+        message: code !== 'UNKNOWN' && typeof raw.message === 'string' && response.status < 500
+          ? raw.message
+          : 'PINGO is unavailable. Refresh to check the latest state.',
       })
     }
-
-    this.#hooks.onServerTime?.(envelope.serverTime)
-    if (method === 'POST') this.#writes.delete(registryId)
-    return envelope.data
+    if (![200, 201].includes(response.status) || !validTime || !envelope.data || typeof envelope.data !== 'object' || 'error' in envelope) {
+      throw unreadable(response.status)
+    }
+    if (options.validate && !options.validate(envelope.data)) throw unreadable(response.status)
+    return envelope.data as T
   }
 }

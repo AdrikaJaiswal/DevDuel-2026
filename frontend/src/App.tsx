@@ -22,6 +22,7 @@ import { RunDetail } from './screens/RunDetail'
 import { Runs } from './screens/Runs'
 import { SignIn } from './screens/SignIn'
 import { LocationsProvider } from './state/LocationsContext'
+import { useOnline } from './state/usePolling'
 import { useSession } from './state/SessionContext'
 import { useNav } from './state/useNav'
 
@@ -38,18 +39,19 @@ function Shell() {
     case 'runs':
       return <Runs nav={nav} />
     case 'run':
-      return <RunDetail nav={nav} runId={nav.view.runId} />
+      return <RunDetail key={nav.view.runId} nav={nav} runId={nav.view.runId} />
     case 'quests':
       return <Quests nav={nav} tab={nav.view.tab} />
     case 'quest':
-      return <QuestDetail nav={nav} questId={nav.view.questId} />
+      return <QuestDetail key={nav.view.questId} nav={nav} questId={nav.view.questId} />
     case 'notices':
       return <Notices nav={nav} />
   }
 }
 
 export function App() {
-  const { status, user, bootstrapError, refresh } = useSession()
+  const { status, user, bootstrapError, refresh, expired } = useSession()
+  const online = useOnline()
   const [showIntro, setShowIntro] = useState(() => !hasSeenIntro())
 
   if (status === 'loading') {
@@ -73,7 +75,7 @@ export function App() {
           </Button>
         </div>
         <p className="faint">
-          Nothing has been saved and nothing has been sent. Your data is safe on the server.
+          Reconnect to check your session and the latest parcel status.
         </p>
       </div>
     )
@@ -83,7 +85,7 @@ export function App() {
     // An anonymous visitor sees the intro once. Everyone else goes straight to
     // sign-in. Nothing is stored, so this is only a UI preference. Once login
     // succeeds this component re-renders with a user and moves on by itself.
-    return showIntro ? (
+    return showIntro && !expired ? (
       <Intro onPlay={() => setShowIntro(false)} />
     ) : (
       <SignIn onSignedIn={() => undefined} />
@@ -91,7 +93,8 @@ export function App() {
   }
 
   return (
-    <LocationsProvider>
+    <LocationsProvider key={user.id}>
+      {!online && <div className="offline" role="alert">Offline • Showing the last update. Reconnect to make changes.</div>}
       <Shell />
     </LocationsProvider>
   )

@@ -20,11 +20,14 @@ interface Stamped {
 
 /** Descending (createdAt, id), which is the order the contract guarantees. */
 function compareDescending(a: Stamped, b: Stamped): number {
-  if (a.createdAt === b.createdAt) {
+  const time = (value: string) => value.replace(/Z$/, value.includes('.') ? '' : '.').padEnd(26, '0')
+  const left = time(a.createdAt)
+  const right = time(b.createdAt)
+  if (left === right) {
     if (a.id === b.id) return 0
     return a.id > b.id ? -1 : 1
   }
-  return a.createdAt > b.createdAt ? -1 : 1
+  return left > right ? -1 : 1
 }
 
 export function sortNewest<T extends Stamped>(items: readonly T[]): T[] {

@@ -1,14 +1,3 @@
-/**
- * Polling.
- *
- * Contract: visible activity every 5s, open chat every 2s, immediately on focus
- * or reconnect and after a mutation. No overlapping requests. Ignore stale
- * responses. Back off up to 30s on errors and respect longer server cooldowns.
- *
- * Pausing while the tab is hidden is not optional: a background tab polling a
- * session API is how a demo session gets throttled or expired by its own UI.
- */
-
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 const MAX_BACKOFF_MS = 30_000
@@ -16,8 +5,8 @@ const MAX_BACKOFF_MS = 30_000
 export interface PollingOptions {
   intervalMs: number
   enabled?: boolean
-  /** Longest back the server asked for, in seconds. Overrides local backoff. */
-  retryAfterSeconds?: number | null
+  /** Refetch immediately when the screen's resource changes. */
+  resource?: string
 }
 
 export interface PollingState {
@@ -26,7 +15,7 @@ export interface PollingState {
   /** Set after an error; clears on the next success. Drives the stale banner. */
   hasError: boolean
   /** Force an immediate fetch. Call after any mutation. */
-  refresh: () => void
+  refresh: () => Promise<void>
 }
 
 export function useOnline(): boolean {
@@ -49,98 +38,69 @@ export function useOnline(): boolean {
 export function usePolling(task: () => Promise<unknown>, options: PollingOptions): PollingState {
   const isOnline = useOnline()
   const [hasError, setHasError] = useState(false)
-  const [isPaused, setPaused] = useState(false)
-
+  const [isPaused, setPaused] = useState(() => document.hidden)
   const taskRef = useRef(task)
   taskRef.current = task
-
-  const enabled = options.enabled !== false
-  const running = enabled && isOnline && !isPaused
-
-  const inFlight = useRef(false)
-  const generation = useRef(0)
+  const active = options.enabled !== false && isOnline && !isPaused
+  const pending = useRef<Promise<void> | null>(null)
+  const queued = useRef(false)
+  const enabled = useRef(false)
   const failures = useRef(0)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const run = useCallback(async () => {
-    if (inFlight.current) return // no overlapping requests
-    inFlight.current = true
-    const ticket = ++generation.current
-    try {
-      await taskRef.current()
-      if (ticket === generation.current) {
-        failures.current = 0
-        setHasError(false)
-      }
-    } catch {
-      if (ticket === generation.current) {
-        failures.current += 1
-        setHasError(true)
-      }
-    } finally {
-      inFlight.current = false
-    }
-  }, [])
-
+  // A mutation during a read needs one follow-up fetch after that read settles.
   const refresh = useCallback(() => {
-    void run()
-  }, [run])
-
-  // Immediate fetch on enable, and on focus or reconnect.
-  useEffect(() => {
-    if (!running) return
-    void run()
-
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void run()
+    if (!enabled.current || document.hidden || !navigator.onLine) return Promise.resolve()
+    if (pending.current) {
+      queued.current = true
+      return pending.current
     }
-    document.addEventListener('visibilitychange', onVisible)
-    window.addEventListener('focus', onVisible)
-    window.addEventListener('online', onVisible)
-    return () => {
-      document.removeEventListener('visibilitychange', onVisible)
-      window.removeEventListener('focus', onVisible)
-      window.removeEventListener('online', onVisible)
+    const run = async () => {
+      do {
+        queued.current = false
+        try {
+          await taskRef.current()
+          failures.current = 0
+          setHasError(false)
+        } catch {
+          failures.current++
+          setHasError(true)
+        }
+      } while (queued.current && enabled.current && !document.hidden && navigator.onLine)
     }
-  }, [running, run])
-
-  // Interval with error backoff.
-  useEffect(() => {
-    if (!running) return
-    let cancelled = false
-
-    const schedule = () => {
-      if (cancelled) return
-      const backoffFactor = Math.min(2 ** failures.current, MAX_BACKOFF_MS / options.intervalMs)
-      const serverFloor =
-        options.retryAfterSeconds && options.retryAfterSeconds * 1000 > options.intervalMs
-          ? options.retryAfterSeconds * 1000
-          : 0
-      const delay = Math.min(
-        MAX_BACKOFF_MS,
-        Math.max(options.intervalMs * Math.max(1, backoffFactor), serverFloor),
-      )
-      timer.current = setTimeout(async () => {
-        await run()
-        schedule()
-      }, delay)
-    }
-
-    schedule()
-    return () => {
-      cancelled = true
-      if (timer.current) clearTimeout(timer.current)
-      timer.current = null
-    }
-  }, [running, run, options.intervalMs, options.retryAfterSeconds, hasError])
-
-  // Hidden tabs pause; returning to visible resumes through the effect above.
-  useEffect(() => {
-    const onVisible = () => setPaused(document.visibilityState === 'hidden')
-    onVisible()
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
+    pending.current = run().finally(() => { pending.current = null })
+    return pending.current
   }, [])
+
+  useEffect(() => {
+    const visibility = () => setPaused(document.hidden)
+    document.addEventListener('visibilitychange', visibility)
+    return () => document.removeEventListener('visibilitychange', visibility)
+  }, [])
+
+  useEffect(() => {
+    if (!active) return
+    enabled.current = true
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
+    const tick = async () => {
+      if (cancelled) return
+      await refresh()
+      if (!cancelled) {
+        timer = setTimeout(tick, Math.min(MAX_BACKOFF_MS, options.intervalMs * 2 ** failures.current))
+      }
+    }
+    // Defer one microtask so StrictMode's setup/cleanup pair performs a single read.
+    void Promise.resolve().then(tick)
+    const focus = () => { if (!pending.current) void refresh() }
+    window.addEventListener('focus', focus)
+    return () => {
+      enabled.current = false
+      cancelled = true
+      queued.current = false
+      clearTimeout(timer)
+      window.removeEventListener('focus', focus)
+    }
+  }, [active, refresh, options.intervalMs, options.resource])
 
   return { isOnline, isPaused, hasError, refresh }
 }

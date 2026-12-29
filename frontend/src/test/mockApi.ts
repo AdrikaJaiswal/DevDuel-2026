@@ -100,6 +100,8 @@ export function installMockApi(handlers: {
     const data = (payload: unknown) =>
       reply(200, { data: payload, serverTime: '2026-12-29T12:00:00Z' })
 
+    if (path === '/health') return data({ ok: true })
+    if (path === '/auth/logout') return data({ user: null, csrfToken: 'new-token' })
     if (path === '/auth/session') return data(session)
 
     if (init.method === 'POST' && path === '/auth/login') {

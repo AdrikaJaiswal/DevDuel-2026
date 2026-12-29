@@ -6,9 +6,11 @@
  * else.
  */
 
+import roleLogo from '../assets/pickr.svg'
 import { useState } from 'react'
 import { ApiError } from '../api/errors'
 import { Banner, Button, Field, Select } from '../components/ui'
+import { useRetry } from '../state/useRetry'
 import { useLocations } from '../state/LocationsContext'
 import { useSession } from '../state/SessionContext'
 import type { Nav } from '../state/useNav'
@@ -18,7 +20,7 @@ const DURATIONS = [5, 10, 15] as const
 
 export function NewRun({ nav }: { nav: Nav }) {
   const { api, user } = useSession()
-  const { locations, loading, refresh: refreshLocations } = useLocations()
+  const { locations, loading, error: locationsError, isOnline, refresh: refreshLocations } = useLocations()
 
   const [locationId, setLocationId] = useState('')
   const [capacity, setCapacity] = useState<number>(1)
@@ -26,10 +28,13 @@ export function NewRun({ nav }: { nav: Nav }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const retry = useRetry()
   const selected = locations.find((location) => location.id === locationId)
 
+  const openDetails = nav.replace ?? nav.go
   const submit = async () => {
-    if (!locationId) {
+    if (busy || !isOnline || retry.seconds) return
+    if (!selected) {
       setError('Choose a pickup location.')
       return
     }
@@ -42,12 +47,14 @@ export function NewRun({ nav }: { nav: Nav }) {
         durationMinutes: durationMinutes as 5 | 10 | 15,
       })
       refreshLocations()
-      nav.go({ name: 'run', runId: run.id })
+      openDetails({ name: 'run', runId: run.id })
     } catch (cause) {
+      retry.record(cause)
+      refreshLocations()
       setError(
         cause instanceof ApiError
           ? cause.message
-          : 'The run was not created. Nothing was saved.',
+          : 'Run unconfirmed. Check your runs before retrying.',
       )
     } finally {
       setBusy(false)
@@ -57,12 +64,13 @@ export function NewRun({ nav }: { nav: Nav }) {
   return (
     <div className="app">
       <header className="app__header">
-        <Button variant="ghost" onClick={nav.back}>
+        <Button variant="ghost" disabled={busy} onClick={nav.back}>
           ← Back
         </Button>
         <span className="alias">{user?.alias}</span>
       </header>
 
+      <img src={roleLogo} alt="PICKR" className="role-logo" />
       <h1>Collect for others</h1>
 
       <p className="muted">
@@ -89,7 +97,7 @@ export function NewRun({ nav }: { nav: Nav }) {
             <Select
               id={inputId}
               value={locationId}
-              disabled={loading}
+              disabled={loading || busy}
               aria-describedby={hintId}
               onChange={(event) => setLocationId(event.target.value)}
             >
@@ -103,17 +111,14 @@ export function NewRun({ nav }: { nav: Nav }) {
           )}
         </Field>
 
-        {selected && selected.openSlots === 0 ? (
-          <Banner tone="warn" title="This location is full right now">
-            You can still open a run. Nobody can add to it until a slot frees up.
-          </Banner>
-        ) : null}
+        {locationsError && <Banner tone="error" title={locationsError} />}
 
         <Field label="How many parcels can you carry?">
           {({ inputId }) => (
             <Select
               id={inputId}
               value={capacity}
+              disabled={busy}
               onChange={(event) => setCapacity(Number(event.target.value))}
             >
               {CAPACITY.map((value) => (
@@ -130,6 +135,7 @@ export function NewRun({ nav }: { nav: Nav }) {
             <Select
               id={inputId}
               value={durationMinutes}
+              disabled={busy}
               onChange={(event) => setDurationMinutes(Number(event.target.value))}
             >
               {DURATIONS.map((value) => (
@@ -148,10 +154,11 @@ export function NewRun({ nav }: { nav: Nav }) {
           </p>
         ) : null}
 
-        <Button variant="primary" type="submit" block busy={busy} disabled={!locationId}>
-          {busy ? 'Opening…' : 'Open this run'}
+        <Button variant="primary" type="submit" block busy={busy} disabled={!selected || !isOnline || !!retry.seconds}>
+          {retry.seconds ? `Retry in ${retry.seconds}s` : busy ? 'Opening…' : 'Open this run'}
         </Button>
       </form>
+      <Button variant="ghost" onClick={() => nav.go({ name: 'runs' })}>Your runs</Button>
     </div>
   )
 }

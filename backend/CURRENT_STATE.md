@@ -1,6 +1,6 @@
 # Pingo handoff • 29 December 2026
 
-**Phase 5 communications verified locally.** Integration owner Karthikk. Starting point `1faefd8` on `feature/pingo-core` after PR #7. Test and handoff updates remain unstaged. No deployed URL yet. Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
+**Phase 6 integrated locally.** Integration owner Karthikk. Working tree on `feature/pingo-integration` at `fa6d562` with Phase 5 backend baseline `edfbe82`. No hosted URL. See [Phase 6 recovery notes](../PHASE_6_HANDOFF.md). Read [AGENTS.md](../AGENTS.md), [BACKEND_BIBLE.md](BACKEND_BIBLE.md), [CONTRACT.md](CONTRACT.md) and [DECISIONS.md](DECISIONS.md) before editing.
 
 ## Working surface
 
@@ -69,7 +69,7 @@ From `backend/`, run `.venv/bin/python manage.py reconcile_expiry` once per minu
 
 ## Frontend integration
 
-Use one origin. Proxy `/api/` to `http://127.0.0.1:8000`, preserving the full path, Host, Origin, Cookie, Set-Cookie and X-CSRFToken. With a local UI at `http://localhost:5173` the proxy should preserve `Host: localhost:5173`. If the proxy must rewrite Host, add only the exact browser origin to local `CSRF_TRUSTED_ORIGINS` and restart Django. Forward `/admin/` and `/static/` if needed. No CORS or frontend build is configured.
+Use one origin. Proxy `/api/` to `http://127.0.0.1:8000`, preserving the full path, Host, Origin, Cookie, Set-Cookie and X-CSRFToken. With a local UI at `http://localhost:5173` the proxy should preserve `Host: localhost:5173`. If the proxy must rewrite Host, add only the exact browser origin to local `CSRF_TRUSTED_ORIGINS` and restart Django. Vite already supplies this proxy. Start it with `cd frontend && npm run dev` in a second terminal after dependency installation. Use [the browser rehearsal](../frontend/README.md#rehearsal) with independent profiles. The integrated build uses Django for allowlisted HTML routes and WhiteNoise for `/static/pingo/assets/`. See [release packaging](DEPLOYMENT.md#frontend-packaging).
 
 Use relative fetches with credentials. GET `/api/v1/auth/session` first. Keep `data.csrfToken` in memory, send it in `X-CSRFToken` on every JSON POST, and replace it after login and logout. Send an explicit JSON object, including `{}` on logout and other empty actions. Duplicate keys and extra query parameters are invalid. Refresh the bootstrap on CSRF failure and respect Retry-After. Never cache API responses.
 
@@ -112,6 +112,8 @@ Use a separate staff session. Credentials and role grants are private operator s
 Dismissal rechecks deadlines. Cancellation needs explicit verification of non-collection. A manual return or delivery requires a non-sensitive evidence reference. Completed history can only be dismissed. See [resolution rules](DECISIONS.md#phase-3c--reports-and-staff-actions). Never include credentials, codes, private messages or personal details in staff notes.
 
 ## Checks executed locally
+
+**Phase 6** passed 46 frontend tests plus type checking, lint and build. Django passed 268 PostgreSQL tests including the three SPA routing tests, database checks, migration consistency, strict OpenAPI validation and frozen contract checks. No changes to the 25 API operations or 24 migrations. Chrome exercised all operations with isolated accounts, last-slot contention, chat, persisted notices, handover, disputes and session recovery. Both combined and prebuilt releases passed local static and routing verification.
 
 **Phase 5** passed **33/33** focused tests and **265/265** on the full PostgreSQL `manage.py test` run (55.529 s). Both original failures reproduced because PR #7 registered Notice and replaced the placeholder. The tests now isolate the legacy fallback. No runtime or CI changes were required.
 
@@ -162,4 +164,4 @@ From `backend/` with `.venv/bin/python` as the interpreter
 
 ## Next owner and limits
 
-Rehearse the [three-user flow](tests/test_workflow_http.py) with the frontend team through the same-origin proxy. Verify polling, cursor resets, lost access, read state and both histories in separate browser profiles. Staff provisioning, scheduling, backups and hosting remain operator work. See [DEPLOYMENT.md](DEPLOYMENT.md).
+The integrated frontend is ready for team rehearsal. Keep demo data synthetic. No hosted verification, new CI run, deployment, staff provisioning, scheduling or backup changes were performed. Hosting operators must check the actual builder, secrets, database, TLS, proxy and expiry schedule. See [DEPLOYMENT.md](DEPLOYMENT.md).

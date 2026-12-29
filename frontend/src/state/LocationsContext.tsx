@@ -66,7 +66,7 @@ export function LocationsProvider({ children }: { children: ReactNode }) {
     () => ({
       locations,
       byId,
-      loading: Boolean(user) && !settled,
+      loading: Boolean(user) && !settled && !error,
       error,
       isOnline: polling.isOnline,
       refresh: polling.refresh,

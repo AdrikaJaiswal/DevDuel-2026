@@ -5,16 +5,16 @@ import react from '@vitejs/plugin-react'
 // Origin, Cookie, Set-Cookie and X-CSRFToken (backend/CURRENT_STATE.md).
 // A phone's localhost points at that phone, so phone rehearsal needs a
 // reachable deployment, not this server.
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  base: command === 'build' ? '/static/pingo/' : '/',
   plugins: [react()],
   server: {
     port: 5173,
     strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        target: process.env.PINGO_DEV_API || 'http://127.0.0.1:8000',
         changeOrigin: false,
-        secure: false,
       },
     },
   },
@@ -28,4 +28,4 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
   },
-})
+}))
